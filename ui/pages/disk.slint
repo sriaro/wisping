@@ -559,7 +559,7 @@ export component DiskPage inherits PageFrame {
                         overflow: elide;
                     }
                     ProgressStrip {
-                        active: DiskState.scanning;
+                        active: DiskState.scanning && root.current;
                     }
                 }
                 if !DiskState.scanning: PrimaryButton {

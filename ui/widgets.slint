@@ -581,12 +581,13 @@ export component HeroRing inherits Rectangle {
     in property <int> mode: 0;
     in property <string> big;
     in property <string> small;
+    in property <bool> active: true;
     in property <float> fade: Theme.page-a;
     width: 176px;
     height: 176px;
     property <float> full: root.mode == 2 ? 1 : 0;
     property <float> arc: root.mode == 1 ? 1 : 0;
-    property <float> spin: root.arc > 0.01 ? mod(animation-tick() / 1200ms, 1) : 0;
+    property <float> spin: root.active && root.arc > 0.01 ? mod(animation-tick() / 1200ms, 1) : 0;
     property <angle> a0: root.spin * 360deg;
     animate full { duration: 360ms; easing: ease-out; }
     animate arc { duration: 260ms; easing: ease-out; }

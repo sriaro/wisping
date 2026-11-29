@@ -178,7 +178,7 @@ export component UninstallPage inherits PageFrame {
                         overflow: elide;
                     }
                     ProgressStrip {
-                        active: UninstallState.loading;
+                        active: UninstallState.loading && root.current;
                     }
                 }
                 SecondaryButton {

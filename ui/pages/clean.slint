@@ -227,7 +227,7 @@ export component CleanPage inherits PageFrame {
                         overflow: elide;
                     }
                     ProgressStrip {
-                        active: AppState.busy;
+                        active: AppState.busy && root.current;
                     }
                 }
                 if AppState.has-report: SecondaryButton {

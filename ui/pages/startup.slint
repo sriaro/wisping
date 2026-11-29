@@ -194,7 +194,7 @@ export component StartupPage inherits PageFrame {
                         overflow: elide;
                     }
                     ProgressStrip {
-                        active: AppState.busy;
+                        active: AppState.busy && root.current;
                     }
                 }
                 Text {

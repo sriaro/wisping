@@ -152,7 +152,7 @@ export component BackupsPage inherits PageFrame {
             ProgressStrip {
                 y: 0px;
                 width: parent.width;
-                active: BackupsState.busy;
+                active: BackupsState.busy && root.current;
             }
         }
     }

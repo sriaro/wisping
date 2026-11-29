@@ -138,7 +138,7 @@ export component RegistryPage inherits PageFrame {
                         overflow: elide;
                     }
                     ProgressStrip {
-                        active: AppState.busy;
+                        active: AppState.busy && root.current;
                     }
                 }
                 SecondaryButton {
