@@ -96,6 +96,7 @@ pub fn program_dirs() -> &'static [PathBuf] {
     static DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
     DIRS.get_or_init(|| {
         let mut dirs: Vec<PathBuf> = ["programfiles", "programfiles(x86)", "programw6432"].iter().filter_map(|n| machine(n, 0)).map(PathBuf::from).filter(|p| p.is_absolute()).collect();
+        dirs.sort();
         dirs.dedup();
         dirs
     })
@@ -158,6 +159,12 @@ pub fn var(name: &str) -> Option<String> {
         return hit.clone();
     }
     let value = trusted(name, 0);
-    cache.locked().insert(lower, value.clone());
+    if value.is_some() || lower.len() <= 64 {
+        let mut guard = cache.locked();
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(lower, value.clone());
+    }
     value
 }

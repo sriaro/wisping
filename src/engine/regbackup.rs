@@ -101,12 +101,16 @@ fn publish(dir: &Path, text: &str) -> io::Result<()> {
     let elevated = sys::elevation()?;
     let dir = fsx::PinnedDir::open(dir)?;
     let (path, mut file) = reserve(&dir)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    if elevated {
-        integrity::record(&path, &bytes)?;
+    let result = file.write_all(&bytes).and_then(|_| file.sync_all()).and_then(|_| {
+        if elevated { integrity::record(&path, &bytes) } else { Ok(()) }
+    });
+    if result.is_err() {
+        drop(file);
+        if let Some(name) = path.file_name() {
+            let _ = dir.remove_file(name);
+        }
     }
-    Ok(())
+    result
 }
 
 pub fn plain_name(text: &str) -> bool {
@@ -114,7 +118,7 @@ pub fn plain_name(text: &str) -> bool {
 }
 
 pub fn export_key(hive: Hive, path: &str, dir: &Path) -> io::Result<()> {
-    if path.is_empty() || !plain_name(path) {
+    if path.is_empty() || !plain_name(path) || path.contains(['[', ']']) {
         return Err(io::Error::other("bad key name"));
     }
     let text = key_snapshot(hive, path)?;
@@ -231,7 +235,7 @@ pub fn value_line(name: &str, vtype: &RegType, bytes: &[u8]) -> io::Result<Strin
 }
 
 pub(super) fn export_open_value(hive: Hive, key_path: &str, key: &RegKey, value_name: &str, dir: &Path) -> io::Result<()> {
-    if key_path.is_empty() || !plain_name(key_path) {
+    if key_path.is_empty() || !plain_name(key_path) || key_path.contains(['[', ']']) {
         return Err(io::Error::other("bad key name"));
     }
     let raw = key.get_raw_value(value_name)?;

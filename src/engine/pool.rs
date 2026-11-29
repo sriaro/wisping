@@ -30,11 +30,15 @@ fn push(job: Job) -> std::io::Result<()> {
     let mut q = QUEUE.locked();
     if q.jobs.len() >= q.idle + q.starting && q.workers < MAX_WORKERS {
         q.starting += 1;
-        if let Err(error) = std::thread::Builder::new().name("wisping-worker".into()).spawn(worker) {
-            q.starting -= 1;
-            return Err(error);
+        match std::thread::Builder::new().name("wisping-worker".into()).spawn(worker) {
+            Ok(_) => q.workers += 1,
+            Err(error) => {
+                q.starting -= 1;
+                if q.workers == 0 {
+                    return Err(error);
+                }
+            }
         }
-        q.workers += 1;
     }
     q.jobs.push_back(job);
     drop(q);

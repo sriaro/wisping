@@ -162,7 +162,13 @@ pub fn list() -> Vec<StartupEntry> {
 }
 
 fn valid_path(p: &str) -> bool {
-    p.starts_with('\\') && p.len() >= 2 && !p.contains("..") && !p.contains(['"', '\n', '\r', '/'])
+    p.starts_with('\\')
+        && p.len() >= 2
+        && !p.ends_with('\\')
+        && !p.contains("\\\\")
+        && !p.contains("..")
+        && !p.contains(['"', '/', ':'])
+        && !p.chars().any(char::is_control)
 }
 
 pub fn task_path(xml: &str) -> Option<String> {
@@ -229,13 +235,19 @@ fn backup(file: &Path, backup_dir: &Path, name: &OsStr) -> io::Result<(fsx::Pinn
     let bytes = read_task(file)?;
     let target = fsx::PinnedDir::open(backup_dir)?;
     let mut copy = target.create_file(name)?;
-    copy.write_all(&bytes)?;
-    copy.sync_all()?;
-    if copy.metadata()?.len() != bytes.len() as u64 {
-        return Err(io::Error::other("backup copy failed"));
-    }
-    if sys::elevation()? {
-        super::regbackup::integrity::record(&target.path().join(name), &bytes)?;
+    let written = copy.write_all(&bytes).and_then(|_| copy.sync_all()).and_then(|_| {
+        if copy.metadata()?.len() != bytes.len() as u64 {
+            return Err(io::Error::other("backup copy failed"));
+        }
+        if sys::elevation()? {
+            super::regbackup::integrity::record(&target.path().join(name), &bytes)?;
+        }
+        Ok(())
+    });
+    if let Err(err) = written {
+        drop(copy);
+        let _ = target.remove_file(name);
+        return Err(err);
     }
     Ok((target, copy))
 }

@@ -163,7 +163,7 @@ pub fn install_dirs() -> Vec<(String, String)> {
         .filter(|p| p.location.len() > 5 && p.location.as_bytes()[1] == b':')
         .map(|p| (p.location.trim_end_matches('\\').to_lowercase(), p.name))
         .collect();
-    v.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    v.sort_unstable_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
     v.dedup_by(|a, b| a.0 == b.0);
     v
 }

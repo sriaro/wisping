@@ -13,7 +13,6 @@ use super::startup::{StartupEntry, StartupKind};
 use super::sys;
 
 const SERVICES: &str = "SYSTEM\\CurrentControlSet\\Services";
-const STATE_FILE: &str = "service-start.txt";
 const DEFAULT_ENABLED_START: u32 = 3;
 const STATE_STORE: &str = "SOFTWARE\\Wisping\\ServiceStart";
 const PROTECTED: [&str; 12] = ["WinDefend", "WdNisSvc", "WdFilter", "Sense", "MDCoreSvc", "SecurityHealthService", "wscsvc", "mpssvc", "BFE", "EventLog", "RpcSs", "wuauserv"];
@@ -95,27 +94,6 @@ fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 256 && !name.contains(['\\', '/', '"', '\n', '\r']) && !name.starts_with('.')
 }
 
-fn state_path() -> std::path::PathBuf {
-    data::root().join(STATE_FILE)
-}
-
-fn read_state() -> Vec<(String, u32)> {
-    let text = data::read_text(&state_path(), 64 * 1024).unwrap_or_default();
-    text.lines().filter_map(|l| l.rsplit_once('=')).filter_map(|(n, v)| v.trim().parse().ok().map(|v| (n.to_string(), v))).collect()
-}
-
-fn write_state(items: &[(String, u32)]) -> io::Result<()> {
-    if items.is_empty() {
-        return match fsx::PinnedDir::open(&data::root()).and_then(|dir| dir.remove_file(STATE_FILE.as_ref())) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
-    }
-    let text: String = items.iter().map(|(n, v)| format!("{}={}\r\n", n, v)).collect();
-    data::ensure_root();
-    fsx::write_file(&state_path(), text.as_bytes())
-}
-
 fn saved_start(name: &str) -> Option<u32> {
     let key = regbackup::integrity::open_protected(STATE_STORE, false).ok()??;
     key.get_value::<u32, _>(name.to_lowercase()).ok().filter(|v| *v <= 3)
@@ -128,12 +106,6 @@ fn save_start(name: &str, start: u32) -> io::Result<()> {
 fn forget_start(name: &str) {
     if let Ok(Some(key)) = regbackup::integrity::open_protected(STATE_STORE, true) {
         let _ = key.delete_value(name.to_lowercase());
-    }
-    let mut state = read_state();
-    let before = state.len();
-    state.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
-    if state.len() != before {
-        let _ = write_state(&state);
     }
 }
 

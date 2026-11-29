@@ -362,7 +362,8 @@ pub fn log(line: &str) {
     }
     let s = sys::now_local();
     let stamp = format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", s.year, s.month, s.day, s.hour, s.minute, s.second);
-    let _ = fsx::append_file(&path, format!("{} {}\n", stamp, line).as_bytes());
+    let clean = line.replace(['\r', '\n'], " ");
+    let _ = fsx::append_file(&path, format!("{} {}\n", stamp, clean).as_bytes());
 }
 
 pub fn format_size(bytes: u64) -> String {

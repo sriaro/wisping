@@ -940,7 +940,9 @@ pub fn setup(ui: &MainWindow) {
         let c = ctx.clone();
         move || {
             let path = c.core.locked().last_report.clone();
-            if let Some(p) = path {
+            if let Some(p) = path
+                && fsx::plain_file(&p) == Some(true)
+            {
                 let _ = sys::launch("notepad.exe", &sys::quoted(&p));
             }
         }

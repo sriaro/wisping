@@ -91,32 +91,41 @@ fn parse(data: &[u8]) -> Option<Link> {
     let flags = u32_at(data, 20)?;
     let mut at = HEADER;
     if flags & HAS_ID_LIST != 0 {
-        at += 2 + u16_at(data, at)?;
+        at = at.checked_add(2)?.checked_add(u16_at(data, at)?)?;
     }
     let mut link = Link { env: None, info: None, relative: None };
     if flags & HAS_LINK_INFO != 0 {
         let size = u32_at(data, at)? as usize;
-        link.info = info_path(data.get(at..at + size)?);
-        at += size;
+        let end = at.checked_add(size)?;
+        link.info = info_path(data.get(at..end)?);
+        at = end;
     }
     let unicode = flags & IS_UNICODE != 0;
     for bit in STRINGS {
         if flags & bit == 0 {
             continue;
         }
-        let count = u16_at(data, at)? * if unicode { 2 } else { 1 };
-        let bytes = data.get(at + 2..at + 2 + count)?;
+        let count = u16_at(data, at)?.checked_mul(if unicode { 2 } else { 1 })?;
+        let start = at.checked_add(2)?;
+        let end = start.checked_add(count)?;
+        let bytes = data.get(start..end)?;
         if bit == HAS_RELATIVE_PATH {
             link.relative = if unicode { wide(bytes) } else { narrow(bytes) };
         }
-        at += 2 + count;
+        at = end;
     }
     while let Some(size) = u32_at(data, at).map(|s| s as usize).filter(|&s| s >= 4) {
-        if u32_at(data, at + 4)? == ENV_BLOCK && size >= ENV_BLOCK_SIZE {
-            let block = data.get(at + 8..at + ENV_BLOCK_SIZE)?;
+        let Some(end) = at.checked_add(size) else { break };
+        if end > data.len() {
+            break;
+        }
+        if size >= ENV_BLOCK_SIZE
+            && u32_at(data, at + 4) == Some(ENV_BLOCK)
+            && let Some(block) = data.get(at + 8..at + ENV_BLOCK_SIZE)
+        {
             link.env = wide(&block[260..780]).or_else(|| narrow(&block[..260]));
         }
-        at += size;
+        at = end;
     }
     Some(link)
 }

@@ -90,10 +90,13 @@ fn clean_lower(path: &str) -> String {
     expand_env(path.trim().trim_matches('"')).to_lowercase().replace('/', "\\")
 }
 
-pub fn under_windir(path: &str) -> bool {
-    let p = clean_lower(path);
+fn under_windir_clean(p: &str) -> bool {
     let w = windir();
     p.len() > w.len() && p.starts_with(w) && p.as_bytes()[w.len()] == b'\\'
+}
+
+pub fn under_windir(path: &str) -> bool {
+    under_windir_clean(&clean_lower(path))
 }
 
 fn system_dirs() -> &'static [PathBuf] {
@@ -112,7 +115,7 @@ pub fn is_protected(path: &str) -> bool {
     if !p.contains('\\') {
         return !p.contains(':') && system_dirs().iter().any(|d| d.join(&p).is_file());
     }
-    under_windir(&p) || ["\\windows defender", "\\windows security", "\\windowsapps\\"].iter().any(|m| p.contains(m))
+    under_windir_clean(&p) || ["\\windows defender", "\\windows security", "\\windowsapps\\"].iter().any(|m| p.contains(m))
 }
 
 pub fn direct_child(key: &str, prefix: &str) -> bool {

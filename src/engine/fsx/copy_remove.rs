@@ -73,35 +73,46 @@ pub(super) fn run(source: &PinnedDir, name: &OsStr, target: &PinnedDir, kept: &O
     if original.metadata()?.permissions().readonly() {
         return Err(io::Error::other("readonly"));
     }
-    let retained =OpenOptions::new().read(true).write(true).create_new(true).share_mode(SHARE_READ | 2)
+    let retained = OpenOptions::new().read(true).write(true).create_new(true).share_mode(SHARE_READ | 2)
         .custom_flags(OPEN_REPARSE_POINT).open(target.path.join(kept))?;
-    target.plain_child(&retained)?;
-    let mut state = CopyState {
-        source: identity(HANDLE(original.as_raw_handle()))?,
-        destination: identity(HANDLE(retained.as_raw_handle()))?,
-        verified: false,
-        error: None,
-    };
-    let from = copy_path(source, name)?;
-    let to = copy_path(target, kept)?;
-    let copied = unsafe { CopyFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), Some(copied_stream),
-        Some((&mut state as *mut CopyState).cast()), None, COPY_FILE_COPY_SYMLINK) }.map_err(windows_error);
-    if let Some(error) = state.error { return Err(error); }
-    copied?;
-    if !state.verified { return Err(refused_path()); }
-    retained.sync_all()?;
-    let identity_pin = reopen(&retained, 0, SHARE_ALL)?;
-    drop(retained);
-    let mut backup = reopen(&identity_pin, 0x8000_0000, SHARE_READ)?;
-    target.plain_child(&backup)?;
-    let path = PathBuf::from(OsString::from_wide(&final_path(&backup).ok_or_else(refused_path)?));
-    if path.file_name() != Some(kept) { return Err(refused_path()); }
-    let deletion = reopen(&original, DELETE | READ_ATTRIBUTES, SHARE_READ)?;
-    source.plain_child(&deletion)?;
-    if !same_contents(&mut original, &mut backup)? {
-        return Err(refused_path());
+    let outcome = (|| -> io::Result<File> {
+        target.plain_child(&retained)?;
+        let mut state = CopyState {
+            source: identity(HANDLE(original.as_raw_handle()))?,
+            destination: identity(HANDLE(retained.as_raw_handle()))?,
+            verified: false,
+            error: None,
+        };
+        let from = copy_path(source, name)?;
+        let to = copy_path(target, kept)?;
+        let copied = unsafe { CopyFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), Some(copied_stream),
+            Some((&mut state as *mut CopyState).cast()), None, COPY_FILE_COPY_SYMLINK) }.map_err(windows_error);
+        if let Some(error) = state.error { return Err(error); }
+        copied?;
+        if !state.verified { return Err(refused_path()); }
+        retained.sync_all()?;
+        let identity_pin = reopen(&retained, 0, SHARE_ALL)?;
+        drop(retained);
+        let mut backup = reopen(&identity_pin, 0x8000_0000, SHARE_READ)?;
+        target.plain_child(&backup)?;
+        let path = PathBuf::from(OsString::from_wide(&final_path(&backup).ok_or_else(refused_path)?));
+        if path.file_name() != Some(kept) { return Err(refused_path()); }
+        let deletion = reopen(&original, DELETE | READ_ATTRIBUTES, SHARE_READ)?;
+        source.plain_child(&deletion)?;
+        if !same_contents(&mut original, &mut backup)? {
+            return Err(refused_path());
+        }
+        backup.seek(SeekFrom::Start(0))?;
+        seal(&path, &mut backup)?;
+        Ok(deletion)
+    })();
+    match outcome {
+        Ok(deletion) => {
+            if dispose(&deletion, false) { Ok(()) } else { Err(io::Error::last_os_error()) }
+        }
+        Err(error) => {
+            let _ = target.remove_file(kept);
+            Err(error)
+        }
     }
-    backup.seek(SeekFrom::Start(0))?;
-    seal(&path, &mut backup)?;
-    if dispose(&deletion, false) { Ok(()) } else { Err(io::Error::last_os_error()) }
 }

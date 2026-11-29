@@ -600,6 +600,7 @@ struct Plan {
     recurse: bool,
     age: u64,
     fence: Option<Fence>,
+    _pin: Option<fsx::PinnedDir>,
 }
 
 fn broad(mask: &Mask) -> bool {
@@ -658,7 +659,7 @@ fn plans(t: &CleanTarget, fenced: bool) -> (Vec<Plan>, Vec<PathBuf>) {
                 }
             };
             let any = masks.iter().any(Mask::is_any);
-            out.push(Plan { root, masks, any, recurse, age, fence });
+            out.push(Plan { root, masks, any, recurse, age, fence, _pin: pin });
         }
     }
     (out, refused)
@@ -734,7 +735,7 @@ fn ollama_names(root: &Path, stop: &AtomicBool) -> std::collections::HashMap<Str
             }
             let path = e.path();
             let Ok(m) = e.metadata() else { continue };
-            if fsx::is_reparse(&path) {
+            if fsx::attrs_reparse(m.file_attributes()) {
                 continue;
             }
             if m.is_dir() {
@@ -1072,7 +1073,7 @@ where
                 q.idle -= 1;
             }
         };
-        let outcome = if w.stop.load(Ordering::Relaxed) { Ok(()) } else { std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| list(&w.plans[plan], &dir, &mut sub, &mut acc, w.visit))) };
+        let outcome = if w.stop.load(Ordering::Relaxed) { Ok(()) } else { std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| list(&w.plans[plan], &dir, &mut sub, &mut acc, w.stop, w.visit))) };
         let grow = {
             let mut q = w.queue.locked();
             q.busy -= 1;
@@ -1099,12 +1100,15 @@ where
     }
 }
 
-fn list<A, F>(p: &Plan, dir: &Path, sub: &mut Vec<PathBuf>, acc: &mut A, visit: &F)
+fn list<A, F>(p: &Plan, dir: &Path, sub: &mut Vec<PathBuf>, acc: &mut A, stop: &AtomicBool, visit: &F)
 where
     F: Fn(&Plan, &fs::DirEntry, &fs::Metadata, &mut A),
 {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         let Ok(meta) = entry.metadata() else { continue };
         if fsx::attrs_reparse(meta.file_attributes()) {
             continue;

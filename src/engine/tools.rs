@@ -126,7 +126,7 @@ pub fn set_policy(hive: Hive, policy: &str, mirror: Option<&str>, name: &str, va
         return Err(io::Error::other("unexpected value type"));
     }
     let ids: Vec<String> = keys.iter().map(|k| mark_id(hive, k, name)).collect();
-    let mut marks = read_marks(hive);
+    let mut marks = read_marks();
     let mark_of = |marks: &[(String, Option<u32>)], i: usize| marks.iter().find(|m| m.0 == ids[i]).map(|m| m.1);
     if on {
         let present: Vec<usize> = (0..keys.len()).filter(|&i| state[i].0).collect();
@@ -136,7 +136,7 @@ pub fn set_policy(hive: Hive, policy: &str, mirror: Option<&str>, name: &str, va
                 marks.push((ids[i].clone(), state[i].1));
             }
         }
-        write_marks(hive, &marks)?;
+        write_marks(&marks)?;
         for key in &opened {
             key.as_ref().ok_or_else(|| io::Error::other("key missing"))?.set_value(name, &value)?;
         }
@@ -162,7 +162,7 @@ pub fn set_policy(hive: Hive, policy: &str, mirror: Option<&str>, name: &str, va
         }
     }
     marks.retain(|m| !ids.contains(&m.0));
-    write_marks(hive, &marks)?;
+    write_marks(&marks)?;
     let deleted = acts.iter().any(|a| a.0 == 0 && a.1.is_none());
     if deleted && let Some(key) = opened[0].as_ref()
         && key.enum_values().next().is_none() && key.enum_keys().next().is_none() {
@@ -171,7 +171,6 @@ pub fn set_policy(hive: Hive, policy: &str, mirror: Option<&str>, name: &str, va
     Ok(())
 }
 
-const POLICY_STATE: &str = "policy-state.txt";
 const POLICY_STORE: &str = "SOFTWARE\\Wisping\\PolicyState";
 
 fn mark_id(hive: Hive, key: &str, name: &str) -> String {
@@ -182,18 +181,13 @@ fn mark_value(text: &str) -> Option<u32> {
     text.trim().parse().ok()
 }
 
-fn read_marks(hive: Hive) -> Vec<(String, Option<u32>)> {
-    if hive == Hive::Machine {
-        let Ok(Some(key)) = regbackup::integrity::open_protected(POLICY_STORE, false) else { return Vec::new() };
-        let names: Vec<String> = key.enum_values().flatten().map(|(n, _)| n).collect();
-        return names.into_iter().filter_map(|n| key.get_value::<String, _>(&n).ok().map(|v| (n, mark_value(&v)))).collect();
-    }
-    let machine = format!("{}|", Hive::Machine.short_name());
-    let text = data::read_text(&data::root().join(POLICY_STATE), 64 * 1024).unwrap_or_default();
-    text.lines().filter_map(|l| l.rsplit_once('=')).filter(|(k, _)| !k.starts_with(&machine)).map(|(k, v)| (k.to_string(), mark_value(v))).collect()
+fn read_marks() -> Vec<(String, Option<u32>)> {
+    let Ok(Some(key)) = regbackup::integrity::open_protected(POLICY_STORE, false) else { return Vec::new() };
+    let names: Vec<String> = key.enum_values().flatten().map(|(n, _)| n).collect();
+    names.into_iter().filter_map(|n| key.get_value::<String, _>(&n).ok().map(|v| (n, mark_value(&v)))).collect()
 }
 
-fn write_machine_marks(marks: &[(String, Option<u32>)]) -> io::Result<()> {
+fn write_marks(marks: &[(String, Option<u32>)]) -> io::Result<()> {
     let key = if marks.is_empty() {
         match regbackup::integrity::open_protected(POLICY_STORE, true)? {
             Some(key) => key,
@@ -210,21 +204,6 @@ fn write_machine_marks(marks: &[(String, Option<u32>)]) -> io::Result<()> {
         key.set_value(id, &v.map_or_else(|| "none".to_string(), |v| v.to_string()))?;
     }
     Ok(())
-}
-
-fn write_marks(hive: Hive, marks: &[(String, Option<u32>)]) -> io::Result<()> {
-    if hive == Hive::Machine {
-        return write_machine_marks(marks);
-    }
-    if marks.is_empty() {
-        return match super::fsx::PinnedDir::open(&data::root()).and_then(|dir| dir.remove_file(POLICY_STATE.as_ref())) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
-    }
-    data::ensure_root();
-    let text: String = marks.iter().map(|(k, v)| format!("{}={}\r\n", k, v.map_or_else(|| "none".to_string(), |v| v.to_string()))).collect();
-    super::fsx::write_file(&data::root().join(POLICY_STATE), text.as_bytes())
 }
 
 fn backup_values(hive: Hive, keys: &[&str], opened: &[Option<winreg::RegKey>], idx: &[usize], name: &str, new_backup: &dyn Fn() -> io::Result<PathBuf>) -> io::Result<()> {

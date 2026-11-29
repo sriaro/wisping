@@ -145,6 +145,9 @@ pub fn spawn_with(token: &ShellToken, program: &Path, args: &str) -> std::io::Re
 
 pub fn launch(program: &str, args: &str) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
+    if args.contains(['\r', '\n', '\0']) {
+        return Err(std::io::Error::other("refused"));
+    }
     let exe = system_tool(program);
     if !is_admin() {
         return Command::new(exe).raw_arg(args).spawn().map(drop);

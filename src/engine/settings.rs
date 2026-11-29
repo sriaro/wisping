@@ -126,6 +126,7 @@ pub fn set_remember(on: bool) {
     if !on {
         data::remove_later(STATE);
         data::remove_later(THEME);
+        data::remove_later(CLEAN);
     }
 }
 
@@ -164,9 +165,14 @@ pub fn save_state(state: WindowState) {
 }
 
 pub fn save_clean_list(ids: &[&str]) {
-    data::write_setting(CLEAN, &ids.join("\r\n"));
+    if remember_on() {
+        data::write_setting(CLEAN, &ids.join("\r\n"));
+    }
 }
 
 pub fn clean_list() -> Option<Vec<String>> {
+    if !remember_on() {
+        return None;
+    }
     data::read_setting(CLEAN).map(|text| text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
 }
