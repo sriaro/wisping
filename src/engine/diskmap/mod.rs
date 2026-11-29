@@ -253,26 +253,30 @@ fn list_dir(path: &Path, progress: &Progress, linked: &Mutex<HashSet<u128>>) -> 
         if md.file_type().is_symlink() {
             continue;
         }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let start = l.text.len() as u32;
-        l.text.push_str(&name);
-        let len = name.len() as u32;
         if md.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let start = l.text.len() as u32;
+            l.text.push_str(&name);
+            let len = name.len() as u32;
             l.dirs.push((start, len));
         } else {
             let mut size = if fsx::attrs_cloud(md.file_attributes()) { 0 } else { md.len() };
             if size >= BIG_FILE && !first_link(&entry.path(), linked) {
                 size = 0;
             }
-            files += 1;
-            bytes += size;
+            files = files.saturating_add(1);
+            bytes = bytes.saturating_add(size);
             if size >= BIG_FILE {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let start = l.text.len() as u32;
+                l.text.push_str(&name);
+                let len = name.len() as u32;
                 l.big.push((start, len, size));
             } else {
-                l.small_files += 1;
-                l.small_bytes += size;
-                l.text.truncate(start as usize);
+                l.small_files = l.small_files.saturating_add(1);
+                l.small_bytes = l.small_bytes.saturating_add(size);
             }
         }
     }
@@ -390,8 +394,8 @@ pub fn scan(root: &Path, progress: &Progress) -> Option<Tree> {
             return None;
         }
         let (parent, size, files) = (nodes[i].parent as usize, nodes[i].size, nodes[i].files);
-        nodes[parent].size += size;
-        nodes[parent].files += files;
+        nodes[parent].size = nodes[parent].size.saturating_add(size);
+        nodes[parent].files = nodes[parent].files.saturating_add(files);
         weight[parent] = weight[parent].saturating_add(weight[i]);
     }
     let mut big = 0u32;

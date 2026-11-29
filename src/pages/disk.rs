@@ -282,7 +282,7 @@ fn push_selection(ui: &MainWindow, s: &State) {
         return;
     };
     let n = &tree.nodes[idx as usize];
-    let parent_size = tree.nodes[n.parent.min(tree.nodes.len() as u32 - 1) as usize].size;
+    let parent_size = if n.parent == diskmap::NONE { n.size } else { tree.nodes[n.parent as usize].size };
     let tint = tint_of(tree, idx);
     st.set_sel_valid(true);
     st.set_sel_title(crate::views::ltr(tree.name(n)).into());
@@ -445,33 +445,29 @@ fn push_list(ui: &MainWindow, s: &State) {
             }
         },
         _ => {
-            let Some(owners) = &s.owners else {
-                if s.owners_running {
-                    rows.push(row(-1, i18n::get("disk.grouping"), String::new(), 0, 0.0, 7, 3));
-                }
-                st.set_rows(ModelRc::new(VecModel::from(rows)));
-                st.set_list_back("".into());
-                return;
-            };
-            match s.owner_open {
-                None => {
-                    let top = owners.list.first().map(|o| o.size).unwrap_or(1).max(1);
-                    for (oi, o) in owners.list.iter().enumerate().take(MAX_ROWS) {
-                        rows.push(row(oi as i32, o.name.clone(), i18n::fmt("disk.folders", &[&o.dirs.len().to_string()]), o.size, o.size as f64 / top as f64, (oi % 7) as i32, 0));
+            if let Some(owners) = &s.owners {
+                match s.owner_open {
+                    None => {
+                        let top = owners.list.first().map(|o| o.size).unwrap_or(1).max(1);
+                        for (oi, o) in owners.list.iter().enumerate().take(MAX_ROWS) {
+                            rows.push(row(oi as i32, o.name.clone(), i18n::fmt("disk.folders", &[&o.dirs.len().to_string()]), o.size, o.size as f64 / top as f64, (oi % 7) as i32, 0));
+                        }
                     }
-                }
-                Some(oi) => {
-                    back = i18n::get("disk.back.apps");
-                    if let Some(o) = owners.list.get(oi) {
-                        let mut dirs = o.dirs.clone();
-                        dirs.sort_by_key(|&d| std::cmp::Reverse(tree.nodes[d as usize].size));
-                        let top = dirs.first().map(|&d| tree.nodes[d as usize].size).unwrap_or(1).max(1);
-                        for d in dirs {
-                            let n = &tree.nodes[d as usize];
-                            rows.push(row(d as i32, tree.path_of(d).to_string_lossy().to_string(), i18n::fmt("disk.files", &[&n.files.to_string()]), n.size, n.size as f64 / top as f64, (oi % 7) as i32, 0));
+                    Some(oi) => {
+                        back = i18n::get("disk.back.apps");
+                        if let Some(o) = owners.list.get(oi) {
+                            let mut dirs = o.dirs.clone();
+                            dirs.sort_by_key(|&d| std::cmp::Reverse(tree.nodes[d as usize].size));
+                            let top = dirs.first().map(|&d| tree.nodes[d as usize].size).unwrap_or(1).max(1);
+                            for d in dirs {
+                                let n = &tree.nodes[d as usize];
+                                rows.push(row(d as i32, tree.path_of(d).to_string_lossy().to_string(), i18n::fmt("disk.files", &[&n.files.to_string()]), n.size, n.size as f64 / top as f64, (oi % 7) as i32, 0));
+                            }
                         }
                     }
                 }
+            } else if s.owners_running {
+                rows.push(row(-1, i18n::get("disk.grouping"), String::new(), 0, 0.0, 7, 3));
             }
         }
     }
@@ -734,16 +730,20 @@ pub fn install(c: &Ctx) {
                 1 => go_to(&ui, s, idx as u32),
                 2 => {
                     if s.dup_open.is_none() {
-                        s.dup_open = Some(idx as usize);
-                        push_list(&ui, s);
+                        if s.groups.get(idx as usize).is_some() {
+                            s.dup_open = Some(idx as usize);
+                            push_list(&ui, s);
+                        }
                     } else {
                         go_to(&ui, s, idx as u32);
                     }
                 }
                 _ => {
                     if s.owner_open.is_none() {
-                        s.owner_open = Some(idx as usize);
-                        push_list(&ui, s);
+                        if s.owners.as_ref().is_some_and(|o| o.list.get(idx as usize).is_some()) {
+                            s.owner_open = Some(idx as usize);
+                            push_list(&ui, s);
+                        }
                     } else {
                         go_to(&ui, s, idx as u32);
                     }
@@ -812,8 +812,12 @@ pub fn install(c: &Ctx) {
         let target = with(|s| {
             let tree = s.tree.as_ref()?;
             let idx = s.selected.unwrap_or(s.current);
-            let is_dir = tree.nodes.get(idx as usize)?.kind == Kind::Dir;
-            Some((tree.path_of(idx), is_dir))
+            let node = tree.nodes.get(idx as usize)?;
+            if node.kind == Kind::Small {
+                let parent = if node.parent == diskmap::NONE { 0 } else { node.parent };
+                return Some((tree.path_of(parent), true));
+            }
+            Some((tree.path_of(idx), node.kind == Kind::Dir))
         });
         if let Some((p, dir)) = target {
             reveal(&p, dir);

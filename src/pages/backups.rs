@@ -37,6 +37,7 @@ fn known<R>(read: impl FnOnce(&Facts) -> R) -> R {
 fn forget() {
     FACTS_GEN.fetch_add(1, Ordering::SeqCst);
     FACTS.with(|f| *f.borrow_mut() = None);
+    LISTED.with(|l| *l.borrow_mut() = None);
 }
 
 fn revalidate(ui: &MainWindow) {
@@ -90,7 +91,7 @@ fn history_rows(list: &[crate::engine::history::Entry]) -> Vec<DataItem> {
                 let mut desc = i18n::fmt("history.clean.desc", &[&e.c.to_string()]);
                 if e.b > 0 {
                     desc.push_str("  ·  ");
-                    desc.push_str(&i18n::fmt("history.failed", &[&data::format_size(e.b)]));
+                    desc.push_str(&i18n::fmt("history.failed", &[&e.b.to_string()]));
                 }
                 let mut r = row("h", e.when.clone(), desc, "trash", 0);
                 r.state = data::format_size(e.a).into();
@@ -289,7 +290,10 @@ fn act(c: &Ctx, id: &str) {
             );
         }
         "viewlog" => {
-            let _ = sys::launch("notepad.exe", &sys::quoted(&data::log_path()));
+            let path = data::log_path();
+            if crate::engine::fsx::plain_file(&path) == Some(true) {
+                let _ = sys::launch("notepad.exe", &sys::quoted(&path));
+            }
         }
         _ => {
             let when = backups::when_of(id);
