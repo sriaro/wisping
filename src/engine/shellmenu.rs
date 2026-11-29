@@ -91,7 +91,7 @@ pub fn list() -> Vec<StartupEntry> {
                         continue;
                     };
                     let program = clsid_server(&clsid).unwrap_or_default();
-                    let shown = if is_guid(&name) { clsid_name(&clsid).unwrap_or(name.clone()) } else { name.clone() };
+                    let shown = if is_guid(&name) { clsid_name(&clsid).unwrap_or_else(|| name.clone()) } else { name.clone() };
                     let system = !program.is_empty() && fsx::is_protected(&program);
                     out.push(StartupEntry {
                         kind: StartupKind::Context,
@@ -124,7 +124,7 @@ pub fn list() -> Vec<StartupEntry> {
                     out.push(StartupEntry {
                         kind: StartupKind::Context,
                         name: shown,
-                        command: command.clone(),
+                        command,
                         enabled: !regbackup::has_value(&sub, "LegacyDisable"),
                         missing: exe.as_deref().map(registry::missing).unwrap_or(false),
                         hive,
@@ -170,14 +170,27 @@ pub fn set_blocked(hive: Hive, clsid: &str, on: bool) -> io::Result<()> {
         let key = hive.create(BLOCKED)?;
         key.set_value(clsid, &"")
     } else {
+        let read = match hive.open(BLOCKED) {
+            Ok(key) => key,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let names: Vec<String> = read.enum_values().flatten().map(|v| v.0).filter(|n| n.eq_ignore_ascii_case(clsid)).collect();
+        if names.is_empty() {
+            return Ok(());
+        }
+        drop(read);
         let key = match hive.open_write(BLOCKED) {
             Ok(key) => key,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
-        let names: Vec<String> = key.enum_values().flatten().map(|v| v.0).filter(|n| n.eq_ignore_ascii_case(clsid)).collect();
         for n in names {
-            key.delete_value(n)?;
+            match key.delete_value(n) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }

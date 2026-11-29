@@ -20,6 +20,7 @@ pub fn clean() -> i32 {
     let idx: Vec<usize> = (0..targets.len()).filter(|&i| targets[i].selected && !(targets[i].needs_admin && !admin)).collect();
     if idx.is_empty() {
         data::log("silent clean skipped: nothing selected");
+        data::flush();
         return 2;
     }
     if admin && settings::restore_point_on() {
@@ -35,5 +36,6 @@ pub fn clean() -> i32 {
     let lines: Vec<report::Line> = idx.iter().enumerate().map(|(n, &i)| report::Line { name: i18n::get(&format!("t.{}", targets[i].id)), before: &before[n], after: &targets[i] }).collect();
     report::write_clean(&lines);
     data::log(&format!("silent clean freed {} failed {}", freed, failed));
+    data::flush();
     if failed > 0 { 1 } else { 0 }
 }

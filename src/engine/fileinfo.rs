@@ -215,13 +215,14 @@ pub fn publisher(path: &str) -> String {
             return v.clone();
     }
     let value = if admin_only(p) { company(p) } else { signer(p).unwrap_or_default() };
+    drop(file);
+    drop(dir);
     let mut cached = cache.locked();
     if cached.map.len() >= CACHE_LIMIT {
         cached.map.clear();
     }
     cached.map.insert(key, (stamp.0, stamp.1, value.clone()));
     cached.dirty = true;
-    drop(file);
-    drop(dir);
+    drop(cached);
     value
 }

@@ -46,10 +46,10 @@ fn same_contents(source: &mut File, backup: &mut File) -> io::Result<bool> {
     source.seek(SeekFrom::Start(0))?;
     backup.seek(SeekFrom::Start(0))?;
     if source.metadata()?.len() != backup.metadata()?.len() { return Ok(false); }
-    let mut left = [0u8; 65536];
-    let mut right = [0u8; 65536];
+    let mut buffer = vec![0u8; 1 << 17];
+    let (left, right) = buffer.split_at_mut(1 << 16);
     loop {
-        let count = source.read(&mut left)?;
+        let count = source.read(left)?;
         if count == 0 { return Ok(true); }
         backup.read_exact(&mut right[..count])?;
         if left[..count] != right[..count] { return Ok(false); }

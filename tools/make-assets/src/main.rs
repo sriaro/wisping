@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 
 mod header;
 
@@ -52,10 +52,11 @@ fn solid(color: Color) -> Paint<'static> {
 
 fn gradient(a: (f32, f32), b: (f32, f32), stops: &[(f32, Color)]) -> Paint<'static> {
     let stops: Vec<GradientStop> = stops.iter().map(|(p, c)| GradientStop::new(*p, *c)).collect();
-    let mut p = Paint::default();
-    p.shader = LinearGradient::new(Point::from_xy(a.0, a.1), Point::from_xy(b.0, b.1), stops, SpreadMode::Pad, Transform::identity()).unwrap();
-    p.anti_alias = true;
-    p
+    Paint {
+        shader: LinearGradient::new(Point::from_xy(a.0, a.1), Point::from_xy(b.0, b.1), stops, SpreadMode::Pad, Transform::identity()).unwrap(),
+        anti_alias: true,
+        ..Paint::default()
+    }
 }
 
 fn render(px: u32) -> Pixmap {
@@ -67,18 +68,20 @@ fn render(px: u32) -> Pixmap {
     let base = gradient((20.0, 14.0), (236.0, 246.0), &[(0.0, rgba(0x2b, 0xe0, 0xc9, 1.0)), (0.55, rgba(0x2f, 0x9b, 0xe8, 1.0)), (1.0, rgba(0x3b, 0x5b, 0xf0, 1.0))]);
     pm.fill_path(&body, &base, FillRule::Winding, t, None);
 
-    let mut glow = Paint::default();
-    glow.shader = RadialGradient::new(
-        Point::from_xy(70.0, 40.0),
-        0.0,
-        Point::from_xy(70.0, 40.0),
-        190.0,
-        vec![GradientStop::new(0.0, rgba(255, 255, 255, 0.42)), GradientStop::new(1.0, rgba(255, 255, 255, 0.0))],
-        SpreadMode::Pad,
-        Transform::identity(),
-    )
-    .unwrap();
-    glow.anti_alias = true;
+    let glow = Paint {
+        shader: RadialGradient::new(
+            Point::from_xy(70.0, 40.0),
+            0.0,
+            Point::from_xy(70.0, 40.0),
+            190.0,
+            vec![GradientStop::new(0.0, rgba(255, 255, 255, 0.42)), GradientStop::new(1.0, rgba(255, 255, 255, 0.0))],
+            SpreadMode::Pad,
+            Transform::identity(),
+        )
+        .unwrap(),
+        anti_alias: true,
+        ..Paint::default()
+    };
     pm.fill_path(&body, &glow, FillRule::Winding, t, None);
 
     let sheen = rounded_rect(14.0, 14.0, 228.0, 118.0, 56.0);
@@ -86,8 +89,7 @@ fn render(px: u32) -> Pixmap {
     pm.fill_path(&sheen, &sheen_paint, FillRule::Winding, t, None);
 
     let rim = rounded_rect(11.5, 11.5, 233.0, 233.0, 58.5);
-    let mut stroke = tiny_skia::Stroke::default();
-    stroke.width = 3.0;
+    let stroke = tiny_skia::Stroke { width: 3.0, ..tiny_skia::Stroke::default() };
     let rim_paint = gradient((0.0, 10.0), (0.0, 246.0), &[(0.0, rgba(255, 255, 255, 0.70)), (0.5, rgba(255, 255, 255, 0.10)), (1.0, rgba(255, 255, 255, 0.28))]);
     pm.stroke_path(&rim, &rim_paint, &stroke, t, None);
 
@@ -113,9 +115,7 @@ fn dark_accent_paint(w: f32, h: f32) -> Paint<'static> {
 fn ring_pixmap(arc_degrees: Option<f32>, dark: bool) -> Pixmap {
     let mut pm = Pixmap::new(440, 440).unwrap();
     let t = Transform::from_scale(2.0, 2.0);
-    let mut stroke = tiny_skia::Stroke::default();
-    stroke.width = 14.0;
-    stroke.line_cap = tiny_skia::LineCap::Round;
+    let stroke = tiny_skia::Stroke { width: 14.0, line_cap: tiny_skia::LineCap::Round, ..tiny_skia::Stroke::default() };
     let paint = if dark { dark_accent_paint(220.0, 220.0) } else { accent_paint(220.0, 220.0) };
     let path = match arc_degrees {
         None => circle(110.0, 110.0, 103.0),
@@ -214,7 +214,7 @@ fn shadow_pixmap(spec: &ShadowSpec) -> (Pixmap, u32, u32) {
     (out, slice, reach)
 }
 
-fn write_shadows(dir: &PathBuf) {
+fn write_shadows(dir: &FsPath) {
     for spec in &SHADOWS {
         let (pm, slice, reach) = shadow_pixmap(spec);
         println!("{} slice {} reach {}", spec.name, slice, reach);
@@ -222,7 +222,7 @@ fn write_shadows(dir: &PathBuf) {
     }
 }
 
-fn write_art(dir: &PathBuf) {
+fn write_art(dir: &FsPath) {
     fs::create_dir_all(dir).unwrap();
     fs::write(dir.join("ring-full.png"), ring_pixmap(None, false).encode_png().unwrap()).unwrap();
     fs::write(dir.join("ring-arc.png"), ring_pixmap(Some(110.0), false).encode_png().unwrap()).unwrap();

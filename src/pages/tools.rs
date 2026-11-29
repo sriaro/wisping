@@ -136,7 +136,6 @@ fn start(c: &Ctx, id: &'static str) {
             crate::winui::trim_soon();
             let c = Ctx::new(ui.as_weak(), core);
             finish(&c, id, result);
-            push(&ui);
             crate::pages::backups::changed(&ui);
         });
     });

@@ -166,18 +166,20 @@ impl Scene<'_> {
         let screen = Transform::from_scale(SCALE, SCALE);
         let r = r * scale;
         if glow > 0.0 {
-            let mut halo = Paint::default();
-            halo.shader = RadialGradient::new(
-                Point::from_xy(cx, cy),
-                0.0,
-                Point::from_xy(cx, cy),
-                r * 1.9,
-                vec![GradientStop::new(0.0, tone(self.shade(cx), 0.36 * glow * alpha)), GradientStop::new(1.0, tone(self.shade(cx), 0.0))],
-                SpreadMode::Pad,
-                Transform::identity(),
-            )
-            .unwrap();
-            halo.anti_alias = true;
+            let halo = Paint {
+                shader: RadialGradient::new(
+                    Point::from_xy(cx, cy),
+                    0.0,
+                    Point::from_xy(cx, cy),
+                    r * 1.9,
+                    vec![GradientStop::new(0.0, tone(self.shade(cx), 0.36 * glow * alpha)), GradientStop::new(1.0, tone(self.shade(cx), 0.0))],
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                )
+                .unwrap(),
+                anti_alias: true,
+                ..Paint::default()
+            };
             pm.fill_path(&PathBuilder::from_circle(cx, cy, r * 1.9).unwrap(), &halo, FillRule::Winding, screen, None);
         }
         let ex = self.end();

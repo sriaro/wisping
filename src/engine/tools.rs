@@ -183,8 +183,7 @@ fn mark_value(text: &str) -> Option<u32> {
 
 fn read_marks() -> Vec<(String, Option<u32>)> {
     let Ok(Some(key)) = regbackup::integrity::open_protected(POLICY_STORE, false) else { return Vec::new() };
-    let names: Vec<String> = key.enum_values().flatten().map(|(n, _)| n).collect();
-    names.into_iter().filter_map(|n| key.get_value::<String, _>(&n).ok().map(|v| (n, mark_value(&v)))).collect()
+    key.enum_values().flatten().filter_map(|(n, _)| key.get_value::<String, _>(&n).ok().map(|v| (n, mark_value(&v)))).collect()
 }
 
 fn write_marks(marks: &[(String, Option<u32>)]) -> io::Result<()> {

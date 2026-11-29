@@ -911,9 +911,11 @@ fn dispose(file: &File, read_only: bool) -> bool {
     if unsafe { SetFileInformationByHandle(handle, FileDispositionInfoEx, &ex as *const _ as *const c_void, size) }.is_ok() {
         return true;
     }
+    let mut restore = None;
     if read_only {
         let Ok(meta) = file.metadata() else { return false };
         let mut perm = meta.permissions();
+        restore = Some(perm.clone());
         #[allow(clippy::permissions_set_readonly_false)]
         perm.set_readonly(false);
         if file.set_permissions(perm).is_err() {
@@ -922,5 +924,9 @@ fn dispose(file: &File, read_only: bool) -> bool {
     }
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     let size = std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32;
-    unsafe { SetFileInformationByHandle(handle, FileDispositionInfo, &info as *const _ as *const c_void, size) }.is_ok()
+    let deleted = unsafe { SetFileInformationByHandle(handle, FileDispositionInfo, &info as *const _ as *const c_void, size) }.is_ok();
+    if !deleted && let Some(perm) = restore {
+        let _ = file.set_permissions(perm);
+    }
+    deleted
 }
