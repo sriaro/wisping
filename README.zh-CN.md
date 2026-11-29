@@ -38,7 +38,7 @@ Wisping 是一款适用于 Windows 10 和 11 的便携式系统维护工具。Wi
 
 ## 构建
 
-需要 Windows 10 或 11、Rust 1.99 或更高版本，以及 MSVC 生成工具。
+需要 Windows 10 或 11、Rust 1.100 或更高版本，以及 MSVC 生成工具。
 
 ```
 cargo build --release --locked

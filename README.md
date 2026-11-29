@@ -38,7 +38,7 @@ Get `Wisping-<version>-windows-x64.zip` from the [Releases page](https://github.
 
 ## Build
 
-Needs Windows 10 or 11, Rust 1.99 or newer and the MSVC build tools.
+Needs Windows 10 or 11, Rust 1.100 or newer and the MSVC build tools.
 
 ```
 cargo build --release --locked
