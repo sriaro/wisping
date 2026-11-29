@@ -5633,7 +5633,7 @@ dependencies = [
 
 [[package]]
 name = "wisping"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "blake3",
  "slint",
