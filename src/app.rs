@@ -1008,13 +1008,10 @@ pub fn setup(ui: &MainWindow) {
             }
         }
     });
-    st.on_dialog_cancel({
-        let c = ctx.clone();
-        move || {
-            let Some(ui) = c.weak.upgrade() else { return };
-            ui.global::<AppState>().set_dialog_open(false);
-            PENDING.with(|p| p.borrow_mut().take());
-        }
+    st.on_dialog_cancel(move || {
+        let Some(ui) = ctx.weak.upgrade() else { return };
+        ui.global::<AppState>().set_dialog_open(false);
+        PENDING.with(|p| p.borrow_mut().take());
     });
 }
 
@@ -1055,24 +1052,21 @@ fn install_window_controls(ui: &MainWindow) {
     st.on_window_close(|| {
         let _ = slint::quit_event_loop();
     });
-    st.on_window_resize({
-        let weak = weak.clone();
-        move |dir| {
-            let Some(ui) = weak.upgrade() else { return };
-            let direction = match dir {
-                0 => ResizeDirection::North,
-                1 => ResizeDirection::South,
-                2 => ResizeDirection::West,
-                3 => ResizeDirection::East,
-                4 => ResizeDirection::NorthWest,
-                5 => ResizeDirection::NorthEast,
-                6 => ResizeDirection::SouthWest,
-                _ => ResizeDirection::SouthEast,
-            };
-            with_window(&ui, |w| {
-                let _ = w.drag_resize_window(direction);
-            });
-        }
+    st.on_window_resize(move |dir| {
+        let Some(ui) = weak.upgrade() else { return };
+        let direction = match dir {
+            0 => ResizeDirection::North,
+            1 => ResizeDirection::South,
+            2 => ResizeDirection::West,
+            3 => ResizeDirection::East,
+            4 => ResizeDirection::NorthWest,
+            5 => ResizeDirection::NorthEast,
+            6 => ResizeDirection::SouthWest,
+            _ => ResizeDirection::SouthEast,
+        };
+        with_window(&ui, |w| {
+            let _ = w.drag_resize_window(direction);
+        });
     });
 }
 
