@@ -88,12 +88,64 @@ pub fn elevation() -> std::io::Result<bool> {
     }
 }
 
-pub struct ShellToken(HANDLE);
+pub struct ShellToken {
+    handle: HANDLE,
+    direct: bool,
+}
 
 impl Drop for ShellToken {
     fn drop(&mut self) {
-        let _ = unsafe { CloseHandle(self.0) };
+        if !self.handle.is_invalid() {
+            let _ = unsafe { CloseHandle(self.handle) };
+        }
     }
+}
+
+fn process_image(process: HANDLE) -> Option<PathBuf> {
+    use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
+    use windows::core::PWSTR;
+    let mut buf = vec![0u16; 260];
+    loop {
+        let mut len = buf.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.is_ok() {
+            return Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])));
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(122) || buf.len() >= 32768 {
+            return None;
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+}
+
+fn is_explorer(process: HANDLE) -> bool {
+    let expected = super::winenv::windows_dir().join("explorer.exe");
+    match (process_image(process).and_then(|p| super::fsx::norm_key(&p)), super::fsx::norm_key(&expected)) {
+        (Some(actual), Some(expected)) => actual == expected,
+        _ => false,
+    }
+}
+
+fn token_elevation_type(token: HANDLE) -> std::io::Result<windows::Win32::Security::TOKEN_ELEVATION_TYPE> {
+    use windows::Win32::Security::{TOKEN_ELEVATION_TYPE, TokenElevationType};
+    let mut kind = TOKEN_ELEVATION_TYPE::default();
+    let mut len = 0u32;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevationType,
+            Some(&mut kind as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut len,
+        )
+    }
+    .map_err(|_| std::io::Error::last_os_error())?;
+    Ok(kind)
+}
+
+fn same_user_default_elevated(token: HANDLE) -> bool {
+    use windows::Win32::Security::TokenElevationTypeDefault;
+    token_elevation_type(token).is_ok_and(|kind| kind == TokenElevationTypeDefault)
+        && matches!((user_sid(), token_sid(token)), (Ok(own), Ok(shell)) if own == shell)
 }
 
 pub fn shell_token() -> Option<ShellToken> {
@@ -107,18 +159,23 @@ pub fn shell_token() -> Option<ShellToken> {
             return None;
         }
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let explorer = is_explorer(process);
         let mut token = HANDLE::default();
         let opened = OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &mut token);
         let _ = CloseHandle(process);
         opened.ok()?;
-        let token = ShellToken(token);
-        if token_elevated(token.0).unwrap_or(true) {
+        let mut token = ShellToken { handle: token, direct: false };
+        if token_elevated(token.handle).unwrap_or(true) {
+            if explorer && same_user_default_elevated(token.handle) {
+                token.direct = true;
+                return Some(token);
+            }
             return None;
         }
         let mut primary = HANDLE::default();
         let access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID;
-        DuplicateTokenEx(token.0, access, None, SecurityImpersonation, TokenPrimary, &mut primary).ok()?;
-        Some(ShellToken(primary))
+        DuplicateTokenEx(token.handle, access, None, SecurityImpersonation, TokenPrimary, &mut primary).ok()?;
+        Some(ShellToken { handle: primary, direct: false })
     }
 }
 
@@ -127,6 +184,13 @@ pub fn quoted(path: &Path) -> String {
 }
 
 pub fn spawn_with(token: &ShellToken, program: &Path, args: &str) -> std::io::Result<()> {
+    if token.direct {
+        let mut cmd = Command::new(program);
+        if !args.is_empty() {
+            cmd.raw_arg(args);
+        }
+        return cmd.spawn().map(drop);
+    }
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::System::Threading::{CREATE_PROCESS_LOGON_FLAGS, CreateProcessWithTokenW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW};
     use windows::core::{PCWSTR, PWSTR};
@@ -135,7 +199,7 @@ pub fn spawn_with(token: &ShellToken, program: &Path, args: &str) -> std::io::Re
     let startup = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
     let mut info = PROCESS_INFORMATION::default();
     unsafe {
-        CreateProcessWithTokenW(token.0, CREATE_PROCESS_LOGON_FLAGS(0), PCWSTR(app.as_ptr()), Some(PWSTR(line.as_mut_ptr())), PROCESS_CREATION_FLAGS(0), None, PCWSTR::null(), &startup, &mut info)
+        CreateProcessWithTokenW(token.handle, CREATE_PROCESS_LOGON_FLAGS(0), PCWSTR(app.as_ptr()), Some(PWSTR(line.as_mut_ptr())), PROCESS_CREATION_FLAGS(0), None, PCWSTR::null(), &startup, &mut info)
             .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))?;
         let _ = CloseHandle(info.hThread);
         let _ = CloseHandle(info.hProcess);
@@ -144,7 +208,6 @@ pub fn spawn_with(token: &ShellToken, program: &Path, args: &str) -> std::io::Re
 }
 
 pub fn launch(program: &str, args: &str) -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
     if args.contains(['\r', '\n', '\0']) {
         return Err(std::io::Error::other("refused"));
     }
@@ -166,7 +229,7 @@ pub fn user_sid() -> std::io::Result<String> {
 
 pub fn shell_user_sid() -> Option<String> {
     let token = shell_token()?;
-    token_sid(token.0).ok()
+    token_sid(token.handle).ok()
 }
 
 fn token_sid(token: HANDLE) -> std::io::Result<String> {
