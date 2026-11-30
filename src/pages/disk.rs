@@ -415,7 +415,7 @@ fn push_list(ui: &MainWindow, s: &State) {
         }
         2 => match s.dup_open {
             None => {
-                if !s.dups_ready {
+                if s.dups_running {
                     rows.push(row(-1, i18n::get("disk.finding"), String::new(), 0, 0.0, 7, 3));
                 }
                 let top = s.groups.first().map(|g| g.wasted()).unwrap_or(1).max(1);
@@ -659,14 +659,23 @@ pub fn install(c: &Ctx) {
         let c = c.clone();
         move || start_scan(&c)
     });
-    st.on_cancel(|| {
-        with(|s| {
-            if let Some(p) = &s.progress {
-                p.cancel.store(true, Ordering::Relaxed);
-            }
-            s.dup_cancel.store(true, Ordering::Relaxed);
-            s.dups_running = false;
-        });
+    st.on_cancel({
+        let c = c.clone();
+        move || {
+            let ui = c.weak.upgrade();
+            with(|s| {
+                if let Some(p) = &s.progress {
+                    p.cancel.store(true, Ordering::Relaxed);
+                }
+                s.dup_cancel.store(true, Ordering::Relaxed);
+                s.dups_running = false;
+                s.owner_cancel.store(true, Ordering::Relaxed);
+                s.owners_running = false;
+                if let Some(ui) = &ui {
+                    push_list(ui, s);
+                }
+            });
+        }
     });
     st.on_crumb({
         let c = c.clone();

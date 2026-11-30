@@ -8,8 +8,6 @@ use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWi
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::GetUserProfileDirectoryW;
 use windows::core::PWSTR;
-use winreg::RegKey;
-use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 
 use super::lock::LockExt;
 use super::{fsx, sys};
@@ -69,7 +67,7 @@ pub fn profile() -> Option<&'static Path> {
 }
 
 fn hklm(key: &str, value: &str) -> Option<String> {
-    RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(key, KEY_READ).ok()?.get_value::<String, _>(value).ok().filter(|v| !v.trim().is_empty())
+    super::regbackup::Hive::Machine.open(key).ok()?.get_value::<String, _>(value).ok().filter(|v| !v.trim().is_empty())
 }
 
 fn machine(name: &str, depth: u8) -> Option<String> {

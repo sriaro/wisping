@@ -50,7 +50,7 @@ fn broken_server(clsid: &RegKey, wow: bool) -> Option<String> {
     let mut first = None;
     let mut found = 0;
     for server in ["InprocServer32", "LocalServer32"] {
-        let Ok(sub) = clsid.open_subkey_with_flags(server, KEY_READ | KEY_WOW64_64KEY) else { continue };
+        let Ok(sub) = registry::target::open_child(clsid, server, KEY_READ | KEY_WOW64_64KEY) else { continue };
         let raw = regbackup::read_string(&sub, "")?;
         if wow && raw.contains('%') {
             return None;
@@ -88,7 +88,7 @@ pub fn extensions(list: &mut Vec<RegIssue>) {
         if !name.starts_with('.') || name.len() < 2 || name.contains(['\\', '/']) {
             continue;
         }
-        let Ok(ext) = root.open_subkey_with_flags(&name, KEY_READ | KEY_WOW64_64KEY) else { continue };
+        let Ok(ext) = registry::target::open_child(&root, &name, KEY_READ | KEY_WOW64_64KEY) else { continue };
         let Some(progid) = regbackup::read_string(&ext, "").filter(|p| !p.trim().is_empty()) else { continue };
         if progid_exists(progid.trim()) {
             continue;
@@ -99,7 +99,10 @@ pub fn extensions(list: &mut Vec<RegIssue>) {
         if ext.enum_keys().flatten().any(|k| !k.eq_ignore_ascii_case("OpenWithProgids") && !k.eq_ignore_ascii_case("OpenWithList")) {
             continue;
         }
-        if ext.open_subkey_with_flags("OpenWithProgids", KEY_READ | KEY_WOW64_64KEY).map(|k| k.enum_values().count() > 0).unwrap_or(false) {
+        if ["OpenWithProgids", "OpenWithList"].iter().any(|sub| {
+            registry::target::open_child(&ext, sub, KEY_READ | KEY_WOW64_64KEY)
+                .map_or_else(|e| e.kind() != std::io::ErrorKind::NotFound, |k| k.enum_values().next().is_some() || k.enum_keys().next().is_some())
+        }) {
             continue;
         }
         list.push(RegIssue::new(Hive::User, "extension", &format!("{}\\{}", path, name), None, &format!("{} -> {}", name, progid.trim())));
@@ -114,7 +117,13 @@ pub fn open_with(list: &mut Vec<RegIssue>) {
             if !name.to_lowercase().ends_with(".exe") || name.contains(['\\', '/']) {
                 continue;
             }
-            let Ok(cmd) = root.open_subkey_with_flags(format!("{}\\shell\\open\\command", name), KEY_READ | KEY_WOW64_64KEY) else { continue };
+            let Ok(cmd) = registry::target::open_child(&root, &name, KEY_READ | KEY_WOW64_64KEY)
+                .and_then(|k| registry::target::open_child(&k, "shell", KEY_READ | KEY_WOW64_64KEY))
+                .and_then(|k| registry::target::open_child(&k, "open", KEY_READ | KEY_WOW64_64KEY))
+                .and_then(|k| registry::target::open_child(&k, "command", KEY_READ | KEY_WOW64_64KEY))
+            else {
+                continue;
+            };
             let Some(raw) = regbackup::read_string(&cmd, "") else { continue };
             let Some(path) = registry::first_path(&raw) else { continue };
             if skip_path(&path) || !registry::missing(&path) {

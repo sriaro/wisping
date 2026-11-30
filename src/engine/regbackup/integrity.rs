@@ -134,7 +134,7 @@ pub(in crate::engine) fn protected_store(store: &str) -> io::Result<RegKey> {
 
 pub(in crate::engine) fn open_protected(store: &str, write: bool) -> io::Result<Option<RegKey>> {
     let access = winreg::enums::KEY_READ | winreg::enums::KEY_WOW64_64KEY | if write { winreg::enums::KEY_SET_VALUE } else { 0 };
-    let key = match RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey_with_flags(store, access) {
+    let key = match crate::engine::registry::target::open(true, store, access, false) {
         Ok(key) => key,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),

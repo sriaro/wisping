@@ -36,7 +36,7 @@ fn program_of(key: &RegKey) -> String {
     let image = regbackup::read_string(key, "ImagePath").map(|i| normalize(&i)).unwrap_or_default();
     let exe = registry::first_path(&image).unwrap_or_default();
     if exe.to_lowercase().ends_with("svchost.exe")
-        && let Ok(params) = key.open_subkey_with_flags("Parameters", KEY_READ | KEY_WOW64_64KEY)
+        && let Ok(params) = registry::target::open_child(key, "Parameters", KEY_READ | KEY_WOW64_64KEY)
             && let Some(dll) = regbackup::read_string(&params, "ServiceDll") {
                 return fsx::expand_env(dll.trim().trim_matches('"'));
             }

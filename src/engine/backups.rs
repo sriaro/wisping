@@ -59,10 +59,11 @@ const OWN_KEYS: [&str; 26] = [
 ];
 
 fn own_key(key: &str) -> bool {
-    let k = key.to_lowercase();
-    OWN_KEYS.iter().copied().map(str::to_lowercase).any(|p| {
-        let child_only = CHILD_ONLY.iter().any(|c| c.eq_ignore_ascii_case(&p));
-        (k == p && !child_only) || fsx::key_within(&k, &p)
+    let b = key.as_bytes();
+    OWN_KEYS.iter().any(|&p| {
+        let pb = p.as_bytes();
+        let within = b.len() > pb.len() && b[pb.len()] == b'\\' && b[..pb.len()].eq_ignore_ascii_case(pb);
+        within || (b.eq_ignore_ascii_case(pb) && !CHILD_ONLY.iter().any(|c| c.eq_ignore_ascii_case(p)))
     })
 }
 

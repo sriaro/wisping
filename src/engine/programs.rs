@@ -51,7 +51,7 @@ pub fn list() -> Vec<Program> {
     for (hive, path) in sources {
         let Ok(key) = hive.open(path) else { continue };
         for name in key.enum_keys().flatten() {
-            let Ok(s) = key.open_subkey_with_flags(&name, KEY_READ | KEY_WOW64_64KEY) else { continue };
+            let Ok(s) = registry::target::open_child(&key, &name, KEY_READ | KEY_WOW64_64KEY) else { continue };
             if regbackup::read_dword(&s, "SystemComponent") == Some(1) || regbackup::has_value(&s, "ParentKeyName") {
                 continue;
             }

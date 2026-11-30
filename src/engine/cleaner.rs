@@ -234,7 +234,7 @@ pub fn steam_ok(path: &str) -> bool {
 }
 
 fn steam_dir() -> Option<String> {
-    let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Software\\Valve\\Steam", KEY_READ).ok()?;
+    let key = reg_open("Software\\Valve\\Steam", false).ok()?;
     let path: String = key.get_value("SteamPath").ok()?;
     let path = path.trim().replace('/', "\\");
     steam_ok(&path).then_some(path)
@@ -284,9 +284,8 @@ const APP_ROOTS: [&str; 13] = [
 
 const SHELL_FOLDERS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
 
-fn shell_folder(hive: winreg::HKEY, value: &str, fallback: &str) -> String {
-    RegKey::predef(hive)
-        .open_subkey_with_flags(SHELL_FOLDERS, KEY_READ)
+fn shell_folder(machine: bool, value: &str, fallback: &str) -> String {
+    registry::target::open(machine, SHELL_FOLDERS, KEY_READ, false)
         .and_then(|key| key.get_value::<String, _>(value))
         .map(|raw| raw.trim().trim_matches('"').to_string())
         .ok()
@@ -384,10 +383,10 @@ pub fn targets() -> Vec<CleanTarget> {
     add(&mut l, i, "%APPDATA%\\Microsoft\\Windows\\Recent\\CustomDestinations", "*", false, 0);
     let i = make(&mut l, "shortcuts", false, false);
     l[i].shortcuts = true;
-    add(&mut l, i, &shell_folder(HKEY_CURRENT_USER, "Desktop", "%USERPROFILE%\\Desktop"), "*.lnk", false, 0);
-    add(&mut l, i, &shell_folder(HKEY_CURRENT_USER, "Programs", "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs"), "*.lnk", true, 0);
-    add_admin(&mut l, i, &shell_folder(HKEY_LOCAL_MACHINE, "Common Desktop", "%PUBLIC%\\Desktop"), "*.lnk", false, 0);
-    add_admin(&mut l, i, &shell_folder(HKEY_LOCAL_MACHINE, "Common Programs", "%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs"), "*.lnk", true, 0);
+    add(&mut l, i, &shell_folder(false, "Desktop", "%USERPROFILE%\\Desktop"), "*.lnk", false, 0);
+    add(&mut l, i, &shell_folder(false, "Programs", "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs"), "*.lnk", true, 0);
+    add_admin(&mut l, i, &shell_folder(true, "Common Desktop", "%PUBLIC%\\Desktop"), "*.lnk", false, 0);
+    add_admin(&mut l, i, &shell_folder(true, "Common Programs", "%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs"), "*.lnk", true, 0);
     let i = make(&mut l, "crash", false, true);
     add(&mut l, i, "%LOCALAPPDATA%\\CrashDumps", "*", true, 0);
     add(&mut l, i, "%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportArchive", "*", true, 0);
@@ -958,8 +957,7 @@ fn personal_dirs() -> &'static [String] {
                 paths.push(PathBuf::from(v));
             }
         }
-        let shell = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
-        if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(shell, KEY_READ) {
+        if let Ok(key) = reg_open(SHELL_FOLDERS, false) {
             for n in ["Desktop", "Personal", "My Pictures", "My Music", "My Video", "Favorites", "{374DE290-123F-4565-9164-39C4925E467B}"] {
                 if let Ok(v) = key.get_value::<String, _>(n) {
                     paths.push(PathBuf::from(fsx::expand_env(&v)));
@@ -1077,15 +1075,23 @@ where
         let grow = {
             let mut q = w.queue.locked();
             q.busy -= 1;
-            if let Some(d) = &w.dirs {
-                d.locked().extend(sub.iter().map(|x| (plan, x.clone())));
-            }
-            let added = !sub.is_empty();
-            q.jobs.extend(sub.drain(..).map(|d| (plan, d)));
-            if added || (q.busy == 0 && q.jobs.is_empty()) {
+            if outcome.is_err() {
+                w.stop.store(true, Ordering::Relaxed);
+                q.jobs.clear();
+                sub.clear();
                 w.ready.notify_all();
+                None
+            } else {
+                if let Some(d) = &w.dirs {
+                    d.locked().extend(sub.iter().map(|x| (plan, x.clone())));
+                }
+                let added = !sub.is_empty();
+                q.jobs.extend(sub.drain(..).map(|d| (plan, d)));
+                if added || (q.busy == 0 && q.jobs.is_empty()) {
+                    w.ready.notify_all();
+                }
+                if q.jobs.len() > q.idle + 1 { reserve_walker() } else { None }
             }
-            if q.jobs.len() > q.idle + 1 { reserve_walker() } else { None }
         };
         if let Err(payload) = outcome {
             std::panic::resume_unwind(payload);
