@@ -294,6 +294,22 @@ fn small_label(count: u32) -> String {
     if count == 1 { "1 small file".to_string() } else { format!("{} small files", count) }
 }
 
+struct FinishTask<'a>(&'a Shared<'a>);
+
+impl Drop for FinishTask<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.progress.cancel.store(true, Ordering::Relaxed);
+            let _guard = self.0.queue.locked();
+            self.0.cv.notify_all();
+        }
+        if self.0.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _guard = self.0.queue.locked();
+            self.0.cv.notify_all();
+        }
+    }
+}
+
 fn work(sh: &Shared) {
     loop {
         let task = {
@@ -311,48 +327,48 @@ fn work(sh: &Shared) {
                 q = sh.cv.wait_timeout(q, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
             }
         };
+        let _finish = FinishTask(sh);
         let listing = list_dir(&task.path, sh.progress, &sh.linked);
         let mut next = Vec::new();
         if let Some(l) = listing {
+            let add = l.dirs.len().saturating_add(l.big.len()).saturating_add(usize::from(l.small_files > 0));
             let mut guard = sh.nodes.locked();
             let (nodes, names) = &mut *guard;
-            let first = nodes.len() as u32;
-            nodes.reserve(l.dirs.len() + l.big.len() + 1);
-            for &(s, len) in &l.dirs {
-                let (off, n) = names.push(l.name(s, len));
-                nodes.push(blank(off, n, task.node, Kind::Dir));
-            }
-            for &(s, len, size) in &l.big {
-                let (off, n) = names.push(l.name(s, len));
-                let mut node = blank(off, n, task.node, Kind::File);
-                node.size = size;
-                node.files = 1;
-                nodes.push(node);
-            }
-            if l.small_files > 0 {
-                let (off, n) = names.push(&small_label(l.small_files));
-                let mut node = blank(off, n, task.node, Kind::Small);
-                node.size = l.small_bytes;
-                node.files = l.small_files;
-                nodes.push(node);
-            }
-            let count = nodes.len() as u32 - first;
-            let parent = &mut nodes[task.node as usize];
-            parent.first = first;
-            parent.count = count;
-            drop(guard);
-            next.reserve(l.dirs.len());
-            for (i, &(s, len)) in l.dirs.iter().enumerate() {
-                next.push(Task { node: first + i as u32, path: task.path.join(l.name(s, len)) });
+            if nodes.len().saturating_add(add) < NONE as usize {
+                let first = nodes.len() as u32;
+                nodes.reserve(add);
+                for &(s, len) in &l.dirs {
+                    let (off, n) = names.push(l.name(s, len));
+                    nodes.push(blank(off, n, task.node, Kind::Dir));
+                }
+                for &(s, len, size) in &l.big {
+                    let (off, n) = names.push(l.name(s, len));
+                    let mut node = blank(off, n, task.node, Kind::File);
+                    node.size = size;
+                    node.files = 1;
+                    nodes.push(node);
+                }
+                if l.small_files > 0 {
+                    let (off, n) = names.push(&small_label(l.small_files));
+                    let mut node = blank(off, n, task.node, Kind::Small);
+                    node.size = l.small_bytes;
+                    node.files = l.small_files;
+                    nodes.push(node);
+                }
+                let count = nodes.len() as u32 - first;
+                let parent = &mut nodes[task.node as usize];
+                parent.first = first;
+                parent.count = count;
+                drop(guard);
+                next.reserve(l.dirs.len());
+                for (i, &(s, len)) in l.dirs.iter().enumerate() {
+                    next.push(Task { node: first + i as u32, path: task.path.join(l.name(s, len)) });
+                }
             }
         }
         if !next.is_empty() {
             sh.pending.fetch_add(next.len(), Ordering::SeqCst);
             sh.queue.locked().extend(next);
-            sh.cv.notify_all();
-        }
-        if sh.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
-            let _guard = sh.queue.locked();
             sh.cv.notify_all();
         }
     }
@@ -385,7 +401,8 @@ pub fn scan(root: &Path, progress: &Progress) -> Option<Tree> {
     if progress.cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let (mut nodes, mut names) = sh.nodes.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Shared { nodes, .. } = sh;
+    let (mut nodes, mut names) = nodes.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     nodes.shrink_to_fit();
     names.seal();
     let mut weight = vec![1u32; nodes.len()];

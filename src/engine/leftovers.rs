@@ -128,11 +128,14 @@ impl Links {
     }
 
     pub fn add_path(&mut self, text: &str) {
-        if let Some(p) = registry::first_path(text).or_else(|| Some(text.trim().trim_matches('"').to_string())) {
-            let key = fsx::expand_env(&p).replace('/', "\\").to_lowercase();
-            if key.len() > 3 {
-                self.paths.push(key);
-            }
+        let trimmed = text.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return;
+        }
+        let raw = registry::first_path(text).unwrap_or_else(|| trimmed.to_string());
+        let key = fsx::expand_env(&raw).replace('/', "\\").to_lowercase();
+        if key.len() > 3 {
+            self.paths.push(key);
         }
     }
 
@@ -178,6 +181,8 @@ pub fn links() -> Links {
             }
         }
     }
+    l.paths.sort_unstable();
+    l.paths.dedup();
     l
 }
 
@@ -248,7 +253,7 @@ fn candidates(root: &Root, links: &Links, own: &[String]) -> Vec<Leftover> {
         if denied(&name) || fsx::plain_dir(&path) != Some(true) || links.linked(&path) {
             continue;
         }
-        if fsx::norm_key(&path).is_some_and(|k| own.iter().any(|o| *o == k || fsx::key_within(o, &k))) {
+        if fsx::norm_key(&path).is_some_and(|k| own.iter().any(|o| *o == k || fsx::key_within(o, &k) || fsx::key_within(&k, o))) {
             continue;
         }
         let days = match root.rule {

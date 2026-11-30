@@ -191,12 +191,12 @@ struct SavedKey {
 }
 
 fn unquote(text: &str) -> Option<(String, &str)> {
-    let mut chars = text.strip_prefix('"')?.char_indices();
+    let mut chars = text.strip_prefix('"')?.chars();
     let mut out = String::new();
-    while let Some((i, c)) = chars.next() {
+    while let Some(c) = chars.next() {
         match c {
-            '"' => return Some((out, &text[i + 2..])),
-            '\\' => match chars.next()?.1 {
+            '"' => return Some((out, chars.as_str())),
+            '\\' => match chars.next()? {
                 c @ ('\\' | '"') => out.push(c),
                 _ => return None,
             },

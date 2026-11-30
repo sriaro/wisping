@@ -533,18 +533,22 @@ fn private_descriptor(descriptor: windows::Win32::Security::PSECURITY_DESCRIPTOR
 
 impl PinnedDir {
     pub fn open(path: &Path) -> io::Result<Self> {
-        Self::walk(path, false, false)
+        Self::walk(path, false)
     }
 
     pub fn create(path: &Path) -> io::Result<Self> {
-        Self::walk(path, true, false)
+        Self::walk(path, true)
     }
 
     pub fn create_private(path: &Path) -> io::Result<Self> {
-        Self::walk(path, true, true)
+        let dir = Self::walk(path, true)?;
+        if dir.keeps_acls() && !dir.is_private() {
+            dir.make_private()?;
+        }
+        Ok(dir)
     }
 
-    fn walk(path: &Path, create: bool, private: bool) -> io::Result<Self> {
+    fn walk(path: &Path, create: bool) -> io::Result<Self> {
         if !path.is_absolute() {
             return Err(refused_path());
         }
@@ -564,7 +568,7 @@ impl PinnedDir {
                     let file = Self::pin(&current, None, READ_ATTRIBUTES)?;
                     dir = Some(Self { path: current.clone(), pins: vec![Arc::new(file)] });
                 }
-                Component::Normal(name) => dir = Some(dir.ok_or_else(refused_path)?.child_inner(name, create, READ_ATTRIBUTES, private)?),
+                Component::Normal(name) => dir = Some(dir.ok_or_else(refused_path)?.child_with_access(name, create, READ_ATTRIBUTES)?),
                 _ => return Err(refused_path()),
             }
         }
@@ -648,7 +652,11 @@ impl PinnedDir {
     }
 
     pub fn private_child(&self, name: &OsStr) -> io::Result<Self> {
-        self.child_inner(name, true, READ_ATTRIBUTES, true)
+        let dir = self.child_with_access(name, true, READ_ATTRIBUTES)?;
+        if dir.keeps_acls() && !dir.is_private() {
+            dir.make_private()?;
+        }
+        Ok(dir)
     }
 
     pub fn deletable_child(&self, name: &OsStr) -> io::Result<Self> {
@@ -678,25 +686,19 @@ impl PinnedDir {
     }
 
     fn child_with_access(&self, name: &OsStr, create: bool, access: u32) -> io::Result<Self> {
-        self.child_inner(name, create, access, false)
-    }
-
-    fn child_inner(&self, name: &OsStr, create: bool, access: u32, private: bool) -> io::Result<Self> {
         child_name(name)?;
         let path = self.path.join(name);
-        let made = create && match fs::create_dir(&path) {
-            Ok(()) => true,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
-            Err(e) => return Err(e),
-        };
+        if create {
+            match fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
         let file = Self::pin(&path, Some(self.handle()), access)?;
         let mut pins = self.pins.clone();
         pins.push(Arc::new(file));
-        let dir = Self { path, pins };
-        if made && private {
-            dir.make_private()?;
-        }
-        Ok(dir)
+        Ok(Self { path, pins })
     }
 
     pub fn read_file(&self, name: &OsStr) -> io::Result<File> {
