@@ -1,0 +1,8 @@
+/target
+/.App
+/data
+/Wisping.exe
+/tools/make-assets/target
+*.log
+/wisping-location.txt
+/.wisping-write-test-*

@@ -1,0 +1,226 @@
+use std::collections::HashSet;
+use std::io;
+use std::path::Path;
+
+use super::data;
+use super::fileinfo;
+use super::fsx;
+use super::regbackup::{self, Hive};
+use super::registry;
+use super::regscan::is_guid;
+use super::startup::{StartupEntry, StartupKind};
+
+const ROOTS: [(&str, &str); 6] = [
+    ("*", "All files"),
+    ("AllFilesystemObjects", "Files and folders"),
+    ("Directory", "Folders"),
+    ("Directory\\Background", "Folder background"),
+    ("Drive", "Drives"),
+    ("Folder", "Folders"),
+];
+
+const BLOCKED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Blocked";
+
+fn classes(hive: Hive) -> &'static str {
+    match hive {
+        Hive::Machine => "SOFTWARE\\Classes",
+        Hive::User => "Software\\Classes",
+    }
+}
+
+pub(super) fn clsid_server(clsid: &str) -> Option<String> {
+    let probes = [
+        (Hive::Machine, format!("SOFTWARE\\Classes\\CLSID\\{}\\InprocServer32", clsid)),
+        (Hive::Machine, format!("SOFTWARE\\Classes\\WOW6432Node\\CLSID\\{}\\InprocServer32", clsid)),
+        (Hive::User, format!("Software\\Classes\\CLSID\\{}\\InprocServer32", clsid)),
+        (Hive::Machine, format!("SOFTWARE\\Classes\\CLSID\\{}\\LocalServer32", clsid)),
+    ];
+    for (hive, path) in probes {
+        if let Ok(key) = hive.open(&path)
+            && let Some(v) = regbackup::read_string(&key, "")
+                && let Some(p) = registry::first_path(&v).or_else(|| Some(fsx::expand_env(v.trim().trim_matches('"')))).filter(|p| !p.is_empty()) {
+                    return Some(p);
+                }
+    }
+    None
+}
+
+pub(super) fn clsid_name(clsid: &str) -> Option<String> {
+    for hive in [Hive::Machine, Hive::User] {
+        if let Ok(key) = hive.open(&format!("{}\\CLSID\\{}", classes(hive), clsid))
+            && let Some(v) = regbackup::read_string(&key, "")
+                && !v.trim().is_empty() && !v.starts_with('@') {
+                    return Some(v.trim().to_string());
+                }
+    }
+    None
+}
+
+fn clsid_registered(clsid: &str) -> bool {
+    let bases = [
+        (Hive::Machine, "SOFTWARE\\Classes\\CLSID"),
+        (Hive::Machine, "SOFTWARE\\Classes\\WOW6432Node\\CLSID"),
+        (Hive::User, "Software\\Classes\\CLSID"),
+        (Hive::Machine, "SOFTWARE\\Classes\\PackagedCom\\ClassIndex"),
+        (Hive::User, "Software\\Classes\\PackagedCom\\ClassIndex"),
+    ];
+    bases.iter().any(|(hive, base)| hive.open(&format!("{}\\{}", base, clsid)).is_ok())
+}
+
+fn blocked_names(hive: Hive) -> Vec<String> {
+    hive.open(BLOCKED).map(|key| key.enum_values().flatten().map(|item| item.0.to_lowercase()).collect()).unwrap_or_default()
+}
+
+pub fn list() -> Vec<StartupEntry> {
+    let blocked: HashSet<String> = blocked_names(Hive::Machine).into_iter().chain(blocked_names(Hive::User)).collect();
+    let mut out = Vec::new();
+    for hive in [Hive::Machine, Hive::User] {
+        for (root, label) in ROOTS {
+            let base = format!("{}\\{}", classes(hive), root);
+            if let Ok(handlers) = hive.open(&format!("{}\\shellex\\ContextMenuHandlers", base)) {
+                for name in handlers.enum_keys().flatten() {
+                    let Ok(sub) = registry::target::open_read(&handlers, &name) else { continue };
+                    let default = regbackup::read_string(&sub, "").unwrap_or_default();
+                    let clsid = if is_guid(default.trim()) {
+                        default.trim().to_string()
+                    } else if is_guid(&name) {
+                        name.clone()
+                    } else {
+                        continue;
+                    };
+                    let program = clsid_server(&clsid).unwrap_or_default();
+                    let shown = if is_guid(&name) { clsid_name(&clsid).unwrap_or_else(|| name.clone()) } else { name.clone() };
+                    let system = !program.is_empty() && fsx::is_protected(&program);
+                    out.push(StartupEntry {
+                        kind: StartupKind::Context,
+                        name: shown,
+                        command: program.clone(),
+                        enabled: !blocked.contains(&clsid.to_lowercase()),
+                        missing: if program.is_empty() { !clsid_registered(&clsid) } else { registry::missing(&program) },
+                        hive,
+                        key_path: format!("{}\\shellex\\ContextMenuHandlers\\{}", base, name),
+                        value_name: clsid,
+                        publisher: fileinfo::publisher(&program),
+                        system,
+                        detail: label.to_string(),
+                        ..Default::default()
+                    });
+                }
+            }
+            if let Ok(verbs) = hive.open(&format!("{}\\shell", base)) {
+                for name in verbs.enum_keys().flatten() {
+                    let Ok(sub) = registry::target::open_read(&verbs, &name) else { continue };
+                    let command = registry::target::open_read(&sub, "command").ok().and_then(|c| regbackup::read_string(&c, "")).unwrap_or_default();
+                    let exe = registry::first_path(&command);
+                    let shown = ["MUIVerb", ""]
+                        .iter()
+                        .filter_map(|v| regbackup::read_string(&sub, v))
+                        .find(|v| !v.trim().is_empty() && !v.starts_with('@'))
+                        .map(|v| v.replace('&', "").trim().to_string())
+                        .unwrap_or_else(|| name.clone());
+                    let system = hive == Hive::Machine && (command.trim().is_empty() || exe.as_deref().map(fsx::is_protected).unwrap_or(true));
+                    out.push(StartupEntry {
+                        kind: StartupKind::Context,
+                        name: shown,
+                        command,
+                        enabled: !regbackup::has_value(&sub, "LegacyDisable"),
+                        missing: exe.as_deref().map(registry::missing).unwrap_or(false),
+                        hive,
+                        key_path: format!("{}\\shell\\{}", base, name),
+                        publisher: exe.as_deref().map(fileinfo::publisher).unwrap_or_default(),
+                        system,
+                        detail: label.to_string(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn locate(hive: Hive, key: &str) -> Option<bool> {
+    if key.is_empty() || key.contains("..") || key.ends_with('\\') {
+        return None;
+    }
+    let lower = key.to_lowercase();
+    let rest = lower.strip_prefix(&format!("{}\\", classes(hive).to_lowercase()))?;
+    for (root, _) in ROOTS {
+        let root = root.to_lowercase();
+        if fsx::direct_child(rest, &format!("{root}\\shellex\\contextmenuhandlers\\")) {
+            return Some(true);
+        }
+        if fsx::direct_child(rest, &format!("{root}\\shell\\")) {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn ignore_missing_open(res: io::Result<winreg::RegKey>) -> io::Result<Option<winreg::RegKey>> {
+    match res {
+        Ok(key) => Ok(Some(key)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn set_blocked(hive: Hive, clsid: &str, on: bool) -> io::Result<()> {
+    if !is_guid(clsid) {
+        return Err(io::Error::other("bad handler"));
+    }
+    if on {
+        return hive.create(BLOCKED)?.set_value(clsid, &"");
+    }
+    let Some(read) = ignore_missing_open(hive.open(BLOCKED))? else { return Ok(()) };
+    let names: Vec<String> = read.enum_values().flatten().map(|v| v.0).filter(|n| n.eq_ignore_ascii_case(clsid)).collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    drop(read);
+    let Some(key) = ignore_missing_open(hive.open_write(BLOCKED))? else { return Ok(()) };
+    for n in names {
+        data::ignore_missing(key.delete_value(n))?;
+    }
+    Ok(())
+}
+
+pub fn set_enabled(e: &mut StartupEntry, enable: bool) -> io::Result<()> {
+    let handler = locate(e.hive, &e.key_path).ok_or_else(|| io::Error::other("bad entry"))?;
+    if handler {
+        if enable {
+            let mut denied = false;
+            for hive in [Hive::Machine, Hive::User] {
+                if let Err(err) = set_blocked(hive, &e.value_name, false) {
+                    denied |= err.kind() == io::ErrorKind::PermissionDenied;
+                }
+            }
+            if denied {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "access denied"));
+            }
+        } else {
+            set_blocked(e.hive, &e.value_name, true)?;
+        }
+    } else {
+        let key = e.hive.open_write(&e.key_path)?;
+        if enable {
+            if regbackup::has_value(&key, "LegacyDisable") {
+                key.delete_value("LegacyDisable")?;
+            }
+        } else {
+            key.set_value("LegacyDisable", &"")?;
+        }
+    }
+    e.enabled = enable;
+    data::log(&format!("context menu {} {}", if enable { "enabled" } else { "disabled" }, e.key_path));
+    Ok(())
+}
+
+pub fn delete(e: &StartupEntry, backup_dir: &Path) -> io::Result<()> {
+    locate(e.hive, &e.key_path).ok_or_else(|| io::Error::other("bad entry"))?;
+    let tree = e.hive.tree(&e.key_path)?;
+    regbackup::export_tree(e.hive, &e.key_path, &tree, backup_dir)?;
+    tree.delete()?;
+    data::log(&format!("context menu deleted {}", e.key_path));
+    Ok(())
+}
