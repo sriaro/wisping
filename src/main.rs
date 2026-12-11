@@ -36,7 +36,7 @@ fn silent_clean() -> i32 {
     if !instance::claim_instance(0) {
         return 3;
     }
-    settings::load();
+    if data::prepare_silent_location().and_then(|()| settings::load()).is_err() { return 1; }
     data::harden_default();
     let admin = sys::is_admin();
     let mut targets = cleaner::targets();
@@ -76,7 +76,7 @@ fn main() {
     if !claimed {
         return;
     }
-    engine::settings::load();
+    let _ = engine::settings::load();
     engine::data::harden_default();
     let result = native::start(true);
     engine::data::flush();

@@ -108,13 +108,29 @@ pub fn default_root() -> PathBuf {
         .clone()
 }
 
-fn read_location(file: &Path) -> Option<PathBuf> {
-    if !fsx::local_drive_path(&file.to_string_lossy()) {
-        return None;
-    }
-    let text = read_text(file, MAX_POINTER)?;
+fn read_location(file: &Path) -> io::Result<Option<PathBuf>> {
+    if !fsx::local_drive_path(&file.to_string_lossy()) { return Ok(None); }
+    let (parent, name) = pointer_parts(file)?;
+    let text = match fsx::PinnedDir::open(parent).and_then(|dir| read_file_text(&dir, name, MAX_POINTER)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let path = PathBuf::from(text.trim());
-    (path.is_absolute() && data_dir_allowed(&path) && fsx::plain_dir(&path) == Some(true) && writable(&path)).then_some(path)
+    if !path.is_absolute() || !data_dir_allowed(&path) { return Err(io::Error::other("badfolder")); }
+    if !writable_in(&fsx::PinnedDir::open(&path)?) { return Err(io::Error::other("nowrite")); }
+    Ok(Some(path))
+}
+
+pub fn prepare_silent_location() -> io::Result<()> {
+    let mut custom = None;
+    for file in pointer_files() {
+        custom = read_location(&file)?;
+        if custom.is_some() { break; }
+    }
+    CUSTOM.store(custom.is_some(), Ordering::SeqCst);
+    set_root(custom.unwrap_or_else(default_root));
+    Ok(())
 }
 
 pub fn is_custom() -> bool {
@@ -123,7 +139,7 @@ pub fn is_custom() -> bool {
 }
 
 fn resolve() -> PathBuf {
-    let custom = pointer_files().iter().find_map(|file| read_location(file));
+    let custom = pointer_files().iter().find_map(|file| read_location(file).ok().flatten());
     CUSTOM.store(custom.is_some(), Ordering::SeqCst);
     custom.unwrap_or_else(default_root)
 }
@@ -207,13 +223,31 @@ impl std::fmt::Display for LocationConflict {
 
 impl std::error::Error for LocationConflict {}
 
-fn require_matching_file(from: &fsx::PinnedDir, to: &fsx::PinnedDir, name: &std::ffi::OsStr) -> io::Result<()> {
-    let mut source = from.read_file(name)?;
+fn matching_file(source: &mut fs::File, to: &fsx::PinnedDir, name: &std::ffi::OsStr) -> io::Result<fs::File> {
     let mut destination = to.read_file(name)?;
-    if fsx::same_contents(&mut source, &mut destination)? {
-        Ok(())
+    if fsx::same_contents(source, &mut destination)? {
+        Ok(destination)
     } else {
         Err(io::Error::new(io::ErrorKind::AlreadyExists, LocationConflict(to.path().join(name))))
+    }
+}
+
+struct MigratedFile {
+    original: fs::File,
+    directory: PathBuf,
+    name: std::ffi::OsString,
+    _matching_destination: Option<fs::File>,
+}
+
+impl MigratedFile {
+    fn remove_original(self) -> io::Result<()> {
+        let dir = fsx::PinnedDir::open(&self.directory)?;
+        let file = dir.open_removable_file(&self.name, false)?;
+        if fsx::file_identity(&file)? != fsx::file_identity(&self.original)? {
+            return Err(io::Error::other("changed"));
+        }
+        fsx::ensure_default_stream(&file)?;
+        fsx::remove_open_file(file)
     }
 }
 
@@ -222,15 +256,16 @@ fn copy_data(
     to: &fsx::PinnedDir,
     controls: &[(PathBuf, &std::ffi::OsStr)],
     copies: &mut Vec<fsx::PendingCopy>,
-    moved_files: &mut Vec<(PathBuf, std::ffi::OsString)>,
-    moved_dirs: &mut Vec<PathBuf>,
-    created_dirs: &mut Vec<PathBuf>,
+    moved_files: &mut Vec<MigratedFile>,
+    moved_dirs: &mut Vec<fsx::DirectoryCleanup>,
+    created_dirs: &mut Vec<fsx::DirectoryCleanup>,
 ) -> io::Result<()> {
     let source = fs::canonicalize(from.path())?;
     let target = fs::canonicalize(to.path())?;
     if source.starts_with(&target) || target.starts_with(&source) {
         return Err(io::Error::other("nested"));
     }
+    moved_dirs.push(from.migration_directory()?);
     for entry in fs::read_dir(from.path())? {
         let entry = entry?;
         let name = entry.file_name();
@@ -248,27 +283,26 @@ fn copy_data(
         }
         if meta.is_dir() {
             let child_src = from.child(&name, false)?;
-            let existed = to.has_plain_entry(&name)?;
-            let child_dst = to.private_child(&name)?;
-            if !existed {
-                created_dirs.push(child_dst.path().to_path_buf());
-            }
-            moved_dirs.push(child_src.path().to_path_buf());
+            let child_dst = to.migration_child(&name, created_dirs)?;
             copy_data(&child_src, &child_dst, controls, copies, moved_files, moved_dirs, created_dirs)?;
         } else if meta.is_file() {
-            if !to.has_plain_entry(&name)? {
-                match from.copy_file_to(&name, to) {
-                    Ok(copy) => {
-                        copies.push(copy);
-                        moved_files.push((from.path().to_path_buf(), name));
-                        continue;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            let mut original = from.migration_source(&name)?;
+            let copy = if to.has_plain_entry(&name)? { None } else {
+                match to.copy_from(&name, &mut original) {
+                    Ok(copy) => Some(copy),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
                     Err(error) => return Err(error),
                 }
-            }
-            require_matching_file(from, to, &name)?;
-            moved_files.push((from.path().to_path_buf(), name));
+            };
+            let matching = if let Some(copy) = copy {
+                copies.push(copy);
+                None
+            } else {
+                Some(matching_file(&mut original, to, &name)?)
+            };
+            moved_files.push(MigratedFile {
+                original, directory: from.path().to_path_buf(), name, _matching_destination: matching,
+            });
         }
     }
     Ok(())
@@ -333,7 +367,7 @@ pub(super) fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
 
 fn clear_pointer() -> io::Result<()> {
     let [primary, fallback] = pointer_files();
-    if read_location(&primary).is_some() {
+    if read_location(&primary).ok().flatten().is_some() {
         remove_pointer(&fallback)?;
         remove_pointer(&primary)
     } else {
@@ -381,16 +415,12 @@ pub fn set_location(new: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let mut created_dirs: Vec<PathBuf> = new.ancestors()
-        .take_while(|ancestor| fsx::plain_exists(ancestor) == Some(false))
-        .map(Path::to_path_buf)
-        .collect();
-    created_dirs.reverse();
+    let mut created_dirs = Vec::new();
     let mut copies = Vec::new();
     let mut moved_files = Vec::new();
     let mut moved_dirs = Vec::new();
     let changed = (|| {
-        let destination = fsx::PinnedDir::create_private(new)?;
+        let destination = fsx::PinnedDir::migration_destination(new, &mut created_dirs)?;
         if !writable_in(&destination) {
             return Err(std::io::Error::other("nowrite"));
         }
@@ -398,7 +428,7 @@ pub fn set_location(new: &Path) -> std::io::Result<()> {
         let source_has_settings = source.as_ref().map(|dir| dir.has_plain_entry(configuration)).transpose()?.unwrap_or(false);
         if let Some(source) = &source {
             if source_has_settings && destination.has_plain_entry(configuration)? {
-                require_matching_file(source, &destination, configuration)?;
+                matching_file(&mut source.read_file(configuration)?, &destination, configuration)?;
             }
             let pointers = pointer_files();
             let controls: Vec<_> = pointers.iter().filter_map(|path| {
@@ -418,7 +448,7 @@ pub fn set_location(new: &Path) -> std::io::Result<()> {
                 Some(path) => write_pointer(path)?,
                 None => clear_pointer()?,
             }
-            for copy in std::mem::take(&mut copies) { copy.commit(); }
+            for copy in &mut copies { copy.commit(); }
             CUSTOM.store(pointer.is_some(), Ordering::SeqCst);
             set_root(new.to_path_buf());
             Ok(())
@@ -430,22 +460,12 @@ pub fn set_location(new: &Path) -> std::io::Result<()> {
     })();
     if let Err(error) = changed {
         let err = fsx::rollback_copies(copies.into_iter().rev(), error);
-        for dir in created_dirs.into_iter().rev() {
-            let _ = fs::remove_dir(dir);
-        }
+        for dir in created_dirs.into_iter().rev() { let _ = dir.remove(); }
         return Err(err);
     }
-    for (dir, name) in moved_files {
-        if let Ok(pinned) = fsx::PinnedDir::open(&dir) {
-            let _ = pinned.remove_file(&name);
-        }
-    }
-    for dir in moved_dirs.into_iter().rev() {
-        let _ = fs::remove_dir(dir);
-    }
-    if current != *new {
-        let _ = fs::remove_dir(&current);
-    }
+    for file in moved_files { let _ = file.remove_original(); }
+    drop(copies);
+    for dir in moved_dirs.into_iter().rev() { let _ = dir.remove(); }
     harden_default();
     Ok(())
 }

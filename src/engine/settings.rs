@@ -110,6 +110,14 @@ impl Settings {
         if !recognized(text) || text.lines().rev().find(|l| !l.trim().is_empty()).map(str::trim) != Some("complete=1") {
             return None;
         }
+        for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
+            let valid = match key.trim() {
+                "log" | "reports" | "backups" | "remember" | "restorepoint" | "lowdisk" | "history" => matches!(value.trim(), "0" | "1"),
+                "keep_recent" => matches!(value.trim(), "all" | "recent"),
+                _ => true,
+            };
+            if !valid { return None; }
+        }
         let mut s = Self::flags(text);
         s.include_recent = text_value(text, "keep_recent") == Some("all");
         if s.remember {
@@ -139,11 +147,12 @@ impl Settings {
         text.into_bytes()
     }
 
-    fn legacy(directory: &fsx::PinnedDir) -> (Self, bool) {
-        let (mut present, mut failed) = (false, false);
+    fn legacy(directory: &fsx::PinnedDir) -> (Self, io::Result<bool>) {
+        let mut present = Ok(false);
         let mut read = |name: &str| match data::read_file_text(directory, name.as_ref(), LEGACY_BYTES) {
-            Ok(text) => { present = true; Some(text) }
-            Err(error) => { failed |= error.kind() != io::ErrorKind::NotFound; None }
+            Ok(text) => { if present.is_ok() { present = Ok(true); } Some(text) }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => { present = Err(error); None }
         };
         let mut s = Self::flags(&read("settings.txt").unwrap_or_default());
         s.include_recent = read("keep-recent.txt").is_some_and(|t| t.trim() == "all");
@@ -152,7 +161,7 @@ impl Settings {
             s.window = read("state.txt").and_then(|t| parse_state(&t));
             s.clean = read("clean.txt").map(|t| t.lines().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned).collect());
         }
-        (s, present && !failed)
+        (s, present)
     }
 
     fn snapshot(directory: &fsx::PinnedDir) -> io::Result<Option<Self>> {
@@ -166,7 +175,7 @@ impl Settings {
     pub(super) fn for_location(directory: &fsx::PinnedDir) -> io::Result<Option<Self>> {
         if let Some(settings) = Self::snapshot(directory)? { return Ok(Some(settings)); }
         let (settings, present) = Self::legacy(directory);
-        Ok(present.then_some(settings))
+        Ok(present?.then_some(settings))
     }
 
     pub(super) fn activate(self, commit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
@@ -178,19 +187,22 @@ impl Settings {
     }
 }
 
-pub fn load() {
+pub fn load() -> io::Result<()> {
     let _location = data::use_location();
-    let (loaded, migrate) = fsx::PinnedDir::open(&data::root()).ok().map_or((Settings::default(), false), |dir| {
-        match Settings::snapshot(&dir) {
-            Ok(Some(s)) => (s, false),
+    let (loaded, migrate) = match fsx::PinnedDir::open(&data::root()) {
+        Ok(dir) => match Settings::snapshot(&dir) {
+            Ok(Some(s)) => (s, Ok(false)),
             Ok(None) => Settings::legacy(&dir),
-            Err(_) => (Settings::legacy(&dir).0, false),
-        }
-    });
+            Err(error) => (Settings::legacy(&dir).0, Err(error)),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !data::is_custom() => (Settings::default(), Ok(false)),
+        Err(error) => (Settings::default(), Err(error)),
+    };
     let mut settings = current().locked();
     cleaner::set_keep_recent(!loaded.include_recent);
     *settings = loaded;
-    if migrate { data::save_settings_later(settings.encode()); }
+    if migrate? { data::save_settings_later(settings.encode()); }
+    Ok(())
 }
 
 pub fn set_keep_recent(keep: bool) {

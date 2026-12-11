@@ -33,11 +33,11 @@ struct Link {
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<usize> {
-    b.get(at..at + 2).map(|s| u16::from_le_bytes([s[0], s[1]]) as usize)
+    Some(u16::from_le_bytes(*b.get(at..)?.first_chunk()?) as usize)
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    Some(u32::from_le_bytes(*b.get(at..)?.first_chunk()?))
 }
 
 fn until_nul(bytes: &[u8]) -> &[u8] {
@@ -118,22 +118,18 @@ fn parse(data: &[u8]) -> Option<Link> {
         }
         at = end;
     }
-    while let Some(size) = u32_at(data, at).map(|s| s as usize).filter(|&s| s >= 4) {
-        let Some(end) = at.checked_add(size) else { break };
-        if end > data.len() {
-            break;
+    let mut extra = data.get(at..)?;
+    while !extra.is_empty() {
+        let size = u32_at(extra, 0)? as usize;
+        if size < 4 { break; }
+        let (block, rest) = extra.split_at_checked(size)?;
+        let sig = u32_at(block, 4)?;
+        if sig == DARWIN_BLOCK { link.darwin = true; }
+        if sig == ENV_BLOCK {
+            if size != ENV_BLOCK_SIZE { return None; }
+            link.env = wide(&block[268..788]).or_else(|| narrow(&block[8..268]));
         }
-        let sig = u32_at(data, at + 4);
-        if sig == Some(DARWIN_BLOCK) {
-            link.darwin = true;
-        }
-        if size >= ENV_BLOCK_SIZE
-            && sig == Some(ENV_BLOCK)
-            && let Some(block) = data.get(at + 8..at + ENV_BLOCK_SIZE)
-        {
-            link.env = wide(&block[260..780]).or_else(|| narrow(&block[..260]));
-        }
-        at = end;
+        extra = rest;
     }
     Some(link)
 }
@@ -179,35 +175,39 @@ fn link_targets(link: Link, dir: &Path) -> Vec<(PathBuf, bool)> {
     out
 }
 
-fn read_link_bytes(link: &Path) -> Option<(PathBuf, Vec<u8>)> {
-    let file = fsx::open_plain(link).ok()?;
+fn read_link_bytes(file: &fs::File) -> Option<Vec<u8>> {
     let meta = file.metadata().ok()?;
     if meta.len() > MAX_LINK {
         return None;
     }
-    let dir = link.parent()?.to_path_buf();
     let mut data = Vec::new();
     if file.take(MAX_LINK + 1).read_to_end(&mut data).is_err() || data.len() as u64 > MAX_LINK {
         return None;
     }
-    Some((dir, data))
+    Some(data)
 }
 
 pub fn file_targets(link: &Path) -> Vec<PathBuf> {
-    let Some((dir, data)) = read_link_bytes(link) else { return Vec::new() };
+    let Some(dir) = link.parent() else { return Vec::new() };
+    let Some(data) = fsx::open_plain(link).ok().and_then(|file| read_link_bytes(&file)) else { return Vec::new() };
     let Some(link) = parse(&data) else { return Vec::new() };
-    link_targets(link, &dir).into_iter().map(|(path, _)| path).collect()
+    link_targets(link, dir).into_iter().map(|(path, _)| path).collect()
 }
 
 pub fn broken(link: &Path) -> bool {
+    fsx::open_plain(link).is_ok_and(|file| broken_open(link, &file))
+}
+
+pub(super) fn broken_open(link: &Path, file: &fs::File) -> bool {
     if link.ancestors().any(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Startup"))) {
         return false;
     }
-    let Some((dir, data)) = read_link_bytes(link) else { return false };
+    let Some(dir) = link.parent() else { return false };
+    let Some(data) = read_link_bytes(file) else { return false };
     let Some(parsed) = parse(&data) else { return false };
     if parsed.darwin {
         return false;
     }
-    let found = link_targets(parsed, &dir);
+    let found = link_targets(parsed, dir);
     found.iter().any(|(_, exact)| *exact) && found.iter().all(|(p, _)| missing(p))
 }

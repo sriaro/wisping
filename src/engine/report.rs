@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::io;
 use std::path::PathBuf;
 
 use super::cleaner::CleanTarget;
@@ -17,8 +18,6 @@ pub fn write_clean(lines: &[Line]) -> Option<PathBuf> {
     if !settings::reports_on() { return None; }
     let s = sys::now_local();
     let directory = fsx::PinnedDir::create_private(&data::root()).and_then(|root| root.private_child("reports".as_ref())).ok()?;
-    let name = format!("clean-{}.txt", sys::stamp_name());
-    let path = directory.path().join(&name);
     let mut out = String::new();
     let _ = write!(out,
         "Wisping - clean report {:04}-{:02}-{:02} {:02}:{:02}:{:02}\r\n\r\n\
@@ -28,16 +27,16 @@ pub fn write_clean(lines: &[Line]) -> Option<PathBuf> {
          - Files are deleted for good (not moved to the Recycle Bin). Files in use are skipped.\r\n\
          - After cleaning, every selected location is scanned again; the remaining size below is that new scan, not an estimate.\r\n\r\n",
         s.year, s.month, s.day, s.hour, s.minute, s.second);
-    let (mut before_bytes, mut before_count, mut freed, mut failed, mut left, mut left_count, mut scan_before, mut scan_after) = (0, 0, 0, 0, 0, 0, 0, 0);
+    let (mut before_bytes, mut before_count, mut freed, mut failed, mut left, mut left_count, mut scan_before, mut scan_after) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     for l in lines {
-        before_bytes += l.before.bytes;
-        before_count += l.before.count;
-        freed += l.after.freed;
-        failed += l.after.failed;
-        left += l.after.bytes;
-        left_count += l.after.count;
-        scan_before += l.before.scan_skipped;
-        scan_after += l.after.scan_skipped;
+        before_bytes = before_bytes.saturating_add(l.before.bytes);
+        before_count = before_count.saturating_add(l.before.count);
+        freed = freed.saturating_add(l.after.freed);
+        failed = failed.saturating_add(l.after.failed);
+        left = left.saturating_add(l.after.bytes);
+        left_count = left_count.saturating_add(l.after.count);
+        scan_before = scan_before.saturating_add(l.before.scan_skipped);
+        scan_after = scan_after.saturating_add(l.after.scan_skipped);
     }
     let _ = write!(out,
         "Totals\r\n  Before: {} in {} files\r\n  Deleted: {}\r\n  Skipped or failed: {} entries\r\n  Left after a new scan: {} in {} files\r\n\r\n",
@@ -79,15 +78,42 @@ pub fn write_clean(lines: &[Line]) -> Option<PathBuf> {
         }
         out.push_str("\r\n");
     }
-    directory.write_file(name.as_ref(), out.as_bytes()).ok()?;
-    let mut names: Vec<_> = std::fs::read_dir(directory.path()).into_iter().flatten().flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| e.file_name())
-        .filter(|n| n.to_str().is_some_and(|n| n.starts_with("clean-") && n.ends_with(".txt")))
-        .collect();
-    names.sort();
-    for name in names.iter().rev().skip(KEEP) {
-        let _ = directory.remove_file(name);
+    save_report(&directory, &sys::stamp_name(), out.as_bytes()).ok()
+}
+
+fn report_id(name: &str) -> Option<(&str, u32)> {
+    let stem = name.strip_prefix("clean-")?.strip_suffix(".txt")?;
+    let (stamp, suffix) = stem.split_at_checked(15)?;
+    if !stamp.bytes().enumerate().all(|(i, b)| if i == 8 { b == b'-' } else { b.is_ascii_digit() }) { return None; }
+    if suffix.is_empty() { return Some((stamp, 0)); }
+    let digits = suffix.strip_prefix('_')?;
+    if digits.len() != 10 || !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let sequence: u32 = digits.parse().ok()?;
+    (sequence > 0).then_some((stamp, sequence))
+}
+
+fn save_report(directory: &fsx::PinnedDir, stamp: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writer = super::lock::LockExt::locked(&WRITER);
+    let exhausted = || io::Error::other("report sequence exhausted");
+    let mut names = Vec::new();
+    let mut sequence = 0u32;
+    for entry in std::fs::read_dir(directory.path())? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Some((date, serial)) = report_id(&name) else { continue };
+        if date == stamp { sequence = sequence.max(serial.checked_add(1).ok_or_else(exhausted)?); }
+        if entry.file_type()?.is_file() { names.push(name); }
     }
-    Some(path)
+    let name = loop {
+        let name = if sequence == 0 { format!("clean-{stamp}.txt") } else { format!("clean-{stamp}_{sequence:010}.txt") };
+        match directory.write_new_file(name.as_ref(), bytes) {
+            Ok(()) => break name,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => sequence = sequence.checked_add(1).ok_or_else(exhausted)?,
+            Err(error) => return Err(error),
+        }
+    };
+    names.sort_unstable();
+    for old in names.iter().rev().skip(KEEP - 1) { let _ = directory.remove_file(old.as_ref()); }
+    Ok(directory.path().join(name))
 }

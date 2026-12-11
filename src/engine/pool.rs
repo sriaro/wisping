@@ -53,7 +53,7 @@ fn worker() {
     loop {
         if let Some(job) = q.jobs.pop_front() {
             drop(q);
-            let _ = catch_unwind(AssertUnwindSafe(job));
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(job)) { drop_panic(payload); }
             super::cpu::normal();
             q = QUEUE.locked();
             continue;
@@ -62,6 +62,10 @@ fn worker() {
         q = READY.wait(q).unwrap_or_else(PoisonError::into_inner);
         q.idle -= 1;
     }
+}
+
+fn drop_panic(payload: Box<dyn std::any::Any + Send>) {
+    catch_unwind(AssertUnwindSafe(|| drop(payload))).unwrap_or_else(|_| std::process::abort());
 }
 
 pub fn spawn(f: impl FnOnce() + Send + 'static) {
@@ -76,8 +80,8 @@ struct Slot<T> {
 }
 
 impl<T> Slot<T> {
-    fn new() -> Arc<Self> {
-        Arc::new(Slot { value: Mutex::new(None), ready: Condvar::new() })
+    fn new() -> Self {
+        Self { value: Mutex::new(None), ready: Condvar::new() }
     }
 
     fn put(&self, result: std::thread::Result<T>) {
@@ -100,19 +104,36 @@ impl<T> Slot<T> {
     }
 }
 
-pub struct Task<T>(Arc<Slot<T>>);
+struct Scheduled<T> {
+    work: Mutex<Option<Box<dyn FnOnce() -> T + Send>>>,
+    result: Slot<T>,
+}
+
+impl<T> Scheduled<T> {
+    fn execute(&self) {
+        let work = self.work.locked().take();
+        if let Some(work) = work { self.result.put(catch_unwind(AssertUnwindSafe(work))); }
+    }
+}
+
+pub struct Task<T>(Arc<Scheduled<T>>);
 
 impl<T> Task<T> {
     pub fn join(self) -> std::thread::Result<T> {
-        self.0.take()
+        if WORKER.with(Cell::get) {
+            let mode = super::cpu::mode();
+            self.0.execute();
+            super::cpu::resume(mode);
+        }
+        self.0.result.take()
     }
 }
 
 pub fn run<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<T> {
-    let slot = Slot::new();
-    let out = slot.clone();
-    spawn(move || out.put(catch_unwind(AssertUnwindSafe(f))));
-    Task(slot)
+    let task = Arc::new(Scheduled { work: Mutex::new(Some(Box::new(f))), result: Slot::new() });
+    let worker = task.clone();
+    spawn(move || worker.execute());
+    Task(task)
 }
 
 struct Local {
@@ -133,7 +154,10 @@ impl ScopeState {
 
     fn complete(&self, job: Job) {
         let _finish = Finish(self);
-        job();
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(job)) {
+            self.lost.fetch_add(1, Ordering::SeqCst);
+            drop_panic(payload);
+        }
     }
 
     fn assist(&self, job: Job) {
@@ -182,7 +206,7 @@ impl<'scope> Scope<'scope, '_> {
         F: FnOnce() -> T + Send + 'scope,
         T: Send + 'scope,
     {
-        let slot = Slot::new();
+        let slot = Arc::new(Slot::new());
         let out = slot.clone();
         let state = self.state.clone();
         let job: Box<dyn FnOnce() + Send + 'scope> = Box::new(move || {
@@ -193,12 +217,6 @@ impl<'scope> Scope<'scope, '_> {
             out.put(result);
         });
         let job: Job = unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + 'scope>, Job>(job) };
-        {
-            let mut local = self.state.local.locked();
-            local.pending += 1;
-            local.waiting.push_back(job);
-        }
-        self.state.done.notify_all();
         let state = self.state.clone();
         let ticket: Job = Box::new(move || {
             let job = state.claim();
@@ -206,13 +224,15 @@ impl<'scope> Scope<'scope, '_> {
                 state.complete(job);
             }
         });
+        let mut local = self.state.local.locked();
         if let Err(e) = push(ticket) {
-            let unstarted = self.state.local.locked().waiting.pop_back();
-            if unstarted.is_some() {
-                drop(Finish(&self.state));
-            }
+            drop(local);
             panic!("failed to spawn thread: {e}");
         }
+        local.waiting.push_back(job);
+        local.pending += 1;
+        drop(local);
+        self.state.done.notify_all();
         ScopedJoinHandle { slot, state: self.state.clone(), scope: PhantomData }
     }
 }

@@ -66,15 +66,15 @@ pub fn run(targets: &mut [CleanTarget], indices: &[usize]) -> Outcome {
     let lines: Vec<_> = before.iter().zip(indices).map(|(before, &i)| report::Line {
         name: i18n::get(&format!("t.{}", before.id)), before, after: &targets[i],
     }).collect();
-    let freed = lines.iter().map(|line| line.after.freed).sum();
-    let failed = lines.iter().map(|line| line.after.failed).sum();
+    let freed = lines.iter().map(|line| line.after.freed).fold(0u64, u64::saturating_add);
+    let failed = lines.iter().map(|line| line.after.failed).fold(0u64, u64::saturating_add);
     history::record("clean", freed, failed, indices.len() as u64);
     Outcome {
         freed,
         failed,
-        left: lines.iter().map(|line| line.after.bytes).sum(),
-        scan_skipped: lines.iter().map(|line| line.after.scan_skipped).sum(),
-        before_skipped: before.iter().map(|target| target.scan_skipped).sum(),
+        left: lines.iter().map(|line| line.after.bytes).fold(0u64, u64::saturating_add),
+        scan_skipped: lines.iter().map(|line| line.after.scan_skipped).fold(0u64, u64::saturating_add),
+        before_skipped: before.iter().map(|target| target.scan_skipped).fold(0u64, u64::saturating_add),
         report: report::write_clean(&lines),
     }
 }

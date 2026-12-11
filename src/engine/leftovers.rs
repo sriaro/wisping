@@ -136,11 +136,14 @@ fn links() -> Links {
     l
 }
 
-struct Measure { size: u64, newest: Option<SystemTime>, has_code: bool }
+struct Measure { size: u64, newest: SystemTime, has_code: bool }
 
 fn measure(dir: &Path, stop_at_code: bool, days: u64) -> Option<Measure> {
-    let cutoff = SystemTime::now().checked_sub(Duration::from_secs(days.saturating_mul(86_400)));
-    let mut m = Measure { size: 0, newest: None, has_code: false };
+    let cutoff = SystemTime::now().checked_sub(Duration::from_secs(days.checked_mul(86_400)?))?;
+    let root = fs::symlink_metadata(dir).ok()?;
+    let newest = fsx::newest(&root)?;
+    if !root.is_dir() || fsx::attrs_reparse(std::os::windows::fs::MetadataExt::file_attributes(&root)) || newest > cutoff { return None; }
+    let mut m = Measure { size: 0, newest, has_code: false };
     let (mut stack, mut seen) = (vec![dir.to_path_buf()], 0usize);
     while let Some(d) = stack.pop() {
         for e in fs::read_dir(d).ok()? {
@@ -149,11 +152,11 @@ fn measure(dir: &Path, stop_at_code: bool, days: u64) -> Option<Measure> {
             if seen > WALK_LIMIT { return None; }
             let meta = e.metadata().ok()?;
             if fsx::attrs_reparse(std::os::windows::fs::MetadataExt::file_attributes(&meta)) { return None; }
-            let stamp = fsx::newest(&meta);
-            if cutoff.is_some_and(|cutoff| stamp.is_some_and(|stamp| stamp > cutoff)) { return None; }
+            let stamp = fsx::newest(&meta)?;
+            if stamp > cutoff { return None; }
             m.newest = m.newest.max(stamp);
             if meta.is_dir() { stack.push(e.path()); continue; }
-            m.size += meta.len();
+            m.size = m.size.saturating_add(meta.len());
             let lower = e.file_name().to_string_lossy().to_lowercase();
             if [".exe", ".dll", ".sys", ".msi", ".com", ".scr", ".bat", ".cmd", ".ps1", ".lnk", ".jar", ".py"].iter().any(|x| lower.ends_with(x)) {
                 if stop_at_code { return None; }
@@ -167,18 +170,14 @@ fn measure(dir: &Path, stop_at_code: bool, days: u64) -> Option<Measure> {
 fn candidates(root: &Root, links: &Links, own: &[String]) -> Vec<Leftover> {
     let Ok(rd) = fs::read_dir(&root.dir) else { return Vec::new() };
     let days = if root.program { PROGRAM_AGE_DAYS } else { DATA_AGE_DAYS };
-    let now = SystemTime::now();
     let mut out = Vec::new();
     for e in rd.flatten() {
         let path = e.path();
         if denied(&e.file_name().to_string_lossy()) || fsx::plain_dir(&path) != Some(true) || links.linked(&path) { continue; }
         if fsx::norm_key(&path).is_some_and(|k| own.iter().any(|o| *o == k || fsx::key_within(o, &k) || fsx::key_within(&k, o))) { continue; }
         let Some(m) = measure(&path, root.program, days) else { continue };
-        let stamp = m.newest.or_else(|| fs::symlink_metadata(&path).ok().and_then(|x| fsx::newest(&x)));
-        if stamp.is_some_and(|s| now.duration_since(s).is_ok_and(|age| age >= Duration::from_secs(days * 86_400))) {
-            let vendor = path.file_name().is_some_and(|n| links.vendor.matches(&n.to_string_lossy()));
-            out.push(Leftover { path, size: m.size, newest: stamp, admin: root.admin, risky: vendor || (!root.program && m.has_code) });
-        }
+        let vendor = path.file_name().is_some_and(|n| links.vendor.matches(&n.to_string_lossy()));
+        out.push(Leftover { path, size: m.size, newest: Some(m.newest), admin: root.admin, risky: vendor || (!root.program && m.has_code) });
     }
     out
 }
@@ -219,7 +218,7 @@ pub fn recycle(path: &Path) -> io::Result<()> {
         ..Default::default()
     };
     let code = unsafe { SHFileOperationW(&mut op) };
-    let gone = fsx::plain_exists(&path) != Some(true);
+    let gone = fsx::plain_exists(&path) == Some(false);
     drop(held);
     if code != 0 || op.fAnyOperationsAborted.as_bool() || !gone { return Err(io::Error::other("norecycle")); }
     Ok(())

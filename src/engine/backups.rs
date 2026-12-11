@@ -99,9 +99,6 @@ fn open_backup(file: &Path) -> Result<fs::File, &'static str> {
     if !plain_file(&meta) {
         return Err("is a link, not a plain file");
     }
-    if meta.len() > MAX_FILE {
-        return Err("is too large");
-    }
     Ok(file)
 }
 
@@ -110,6 +107,7 @@ fn read_backup(file: &Path) -> Result<Vec<u8>, &'static str> {
 }
 
 fn read_held(file: &mut fs::File) -> Result<Vec<u8>, &'static str> {
+    if file.metadata().map_err(|_| "could not be read")?.len() > MAX_FILE { return Err("is too large"); }
     let mut bytes = Vec::new();
     file.take(MAX_FILE + 1).read_to_end(&mut bytes).map_err(|_| "could not be read")?;
     if bytes.len() as u64 > MAX_FILE {
@@ -262,10 +260,11 @@ fn rollback_values(opened: &[RegKey], priors: Vec<(usize, String, Option<RegValu
 
 fn import_keys(keys: &[SavedKey]) -> (io::Result<()>, bool) {
     let mut opened = Vec::with_capacity(keys.len());
+    let mut created = false;
     for saved in keys {
-        match registry::target::open(saved.machine, &saved.path, KEY_READ | KEY_WOW64_64KEY | KEY_WRITE, true) {
+        match registry::target::open_path(saved.machine, &saved.path, KEY_READ | KEY_WOW64_64KEY | KEY_WRITE, Some(&mut created)) {
             Ok(key) => opened.push(key),
-            Err(error) => return (Err(error), false),
+            Err(error) => return (Err(error), created),
         }
     }
     let mut priors = Vec::new();
@@ -275,17 +274,17 @@ fn import_keys(keys: &[SavedKey]) -> (io::Result<()>, bool) {
                 Ok(existing) => Some(existing),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                 Err(error) => {
-                    let partial = !rollback_values(&opened, priors);
+                    let partial = !rollback_values(&opened, priors) || created;
                     return (Err(error), partial);
                 }
             };
-            priors.push((key_idx, value.name.clone(), prev));
             let name: Vec<u16> = value.name.encode_utf16().chain([0]).collect();
             let status = unsafe { RegSetValueExW(HKEY(key.raw_handle()), PCWSTR(name.as_ptr()), None, REG_VALUE_TYPE(value.kind), Some(&value.bytes)) };
             if status.0 != 0 {
-                let partial = !rollback_values(&opened, priors);
+                let partial = !rollback_values(&opened, priors) || created;
                 return (Err(io::Error::from_raw_os_error(status.0 as i32)), partial);
             }
+            priors.push((key_idx, value.name.clone(), prev));
         }
     }
     (Ok(()), false)
@@ -345,18 +344,26 @@ fn can_restore(file: &Path, elevated: bool, receipts: bool) -> bool {
             let needs_seal = elevated || keys.iter().any(|key| key.machine);
             !needs_seal || (receipts && integrity::verify(file, &bytes).unwrap_or(false))
         }
-        Some(Saved::Startup(Hive::User, _)) => !elevated || (receipts && is_sealed(file)),
-        Some(Saved::Startup(Hive::Machine, _) | Saved::Task) => elevated && receipts && is_sealed(file),
+        Some(Saved::Startup(hive, _)) => {
+            if matches!(hive, Hive::Machine) && !elevated { return false; }
+            let Ok(mut held) = open_backup(file) else { return false };
+            fsx::ensure_default_stream(&held).is_ok()
+                && (!elevated || (receipts && read_held(&mut held).is_ok_and(|bytes| integrity::verify(file, &bytes).unwrap_or(false))))
+        }
+        Some(Saved::Task) => elevated && receipts && is_sealed(file),
         None => false,
     }
 }
 
-fn backup_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = fs::read_dir(dir)
-        .map(|rd| rd.flatten().filter(|e| e.metadata().is_ok_and(|m| plain_file(&m))).map(|e| e.path()).collect())
-        .unwrap_or_default();
+fn backup_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if saved_kind(&path).is_some() || plain_file(&entry.metadata()?) { files.push(path); }
+    }
     files.sort();
-    files
+    Ok(files)
 }
 
 fn label_of(file: &Path) -> Option<String> {
@@ -395,7 +402,7 @@ fn ids_in(root: &Path) -> Vec<(String, Vec<PathBuf>)> {
         .collect();
     ids.sort_by(|a, b| b.cmp(a));
     ids.into_iter().filter_map(|id| {
-        let files = backup_files(&root.join(&id));
+        let files = backup_files(&root.join(&id)).ok()?;
         (!files.is_empty()).then_some((id, files))
     }).collect()
 }
@@ -405,7 +412,8 @@ pub fn list() -> Vec<Backup> {
     let receipts = integrity::has_records().unwrap_or(false);
     ids_in(&data::backup_root()).into_iter().map(|(id, files)| {
         let keys = files.iter().take(3).filter_map(|f| label_of(f)).collect();
-        let restorable = files.iter().any(|f| can_restore(f, elevated, receipts));
+        let mut recognized = files.iter().filter(|file| saved_kind(file).is_some()).peekable();
+        let restorable = recognized.peek().is_some() && recognized.all(|file| can_restore(file, elevated, receipts));
         Backup { when: pretty_when(&id), restorable, id, files: files.len(), keys }
     }).collect()
 }
@@ -449,12 +457,14 @@ impl BackupTarget {
         let root = fsx::PinnedDir::open(root)?;
         let dir = if for_delete { root.deletable_child(id.as_ref()) } else { root.child(id.as_ref(), false) };
         let dir = dir.map_err(|error| if error.kind() == io::ErrorKind::NotFound { io::Error::other("gone") } else { error })?;
-        let files = (!for_delete).then(|| backup_files(dir.path()).into_iter().filter_map(|path| {
-            let name = path.file_name()?.to_os_string();
-            let kind = saved_kind(&path)?;
-            let handle = dir.read_file(&name);
-            Some(RestoreFile { name, kind, handle })
-        }).collect());
+        let files = if for_delete { None } else {
+            Some(backup_files(dir.path())?.into_iter().filter_map(|path| {
+                let name = path.file_name()?.to_os_string();
+                let kind = saved_kind(&path)?;
+                let handle = dir.read_file(&name);
+                Some(RestoreFile { name, kind, handle })
+            }).collect())
+        };
         Ok(Self { id, dir, files })
     }
 
@@ -481,7 +491,7 @@ impl BackupTarget {
 }
 
 enum PreparedAction {
-    Task { file: PathBuf, task: String },
+    Task { file: PathBuf, task: String, held: fs::File },
     Startup { destination: fsx::PinnedDir, leaf: OsString, held: fs::File },
 }
 
@@ -515,9 +525,10 @@ fn prepare_copies(pinned: &fsx::PinnedDir, id: &str, elevated: bool, copies: Vec
                     let task = bytes.as_deref().and_then(|bytes| super::tasks::task_path(&decode(bytes)))
                         .ok_or_else(|| refusal(NO_TASK))?;
                     super::tasks::check_restore(&file, &task)?;
-                    PreparedAction::Task { file, task }
+                    PreparedAction::Task { file, task, held }
                 }
                 Saved::Startup(hive, leaf) => {
+                    fsx::ensure_default_stream(&held)?;
                     let folder = super::startup::folder_of(hive)
                         .filter(|folder| fsx::local_drive_path(&folder.to_string_lossy()))
                         .ok_or_else(|| io::Error::other("nofolder"))?;
@@ -606,7 +617,7 @@ fn refusal(why: &str) -> io::Error {
 fn restore_copies(id: &str, copies: Vec<PreparedCopy>, report: &mut RestoreReport) {
     for PreparedCopy { label, action } in copies {
         let result = match action {
-            PreparedAction::Task { file, task } => super::tasks::restore(&file, &task),
+            PreparedAction::Task { file, task, held: _held } => super::tasks::restore(&file, &task),
             PreparedAction::Startup { destination, leaf, mut held } => {
                 destination.restore_file(&leaf, &mut held).map_err(|error| {
                     if error.kind() == io::ErrorKind::AlreadyExists { io::Error::new(io::ErrorKind::AlreadyExists, "exists") } else { error }

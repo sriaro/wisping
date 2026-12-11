@@ -4,7 +4,7 @@ use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Wdk::System::Registry::{KeyNameInformation, NtCreateKey, NtDeleteKey, NtOpenKey, NtQueryKey};
 use windows::Win32::Foundation::{HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_OPENLINK, RtlNtStatusToDosError, UNICODE_STRING};
 use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
-use windows::Win32::System::Registry::{HKEY, RegOpenCurrentUser};
+use windows::Win32::System::Registry::{HKEY, REG_CREATED_NEW_KEY, RegOpenCurrentUser};
 use windows::core::PWSTR;
 use winreg::RegKey;
 use winreg::enums::{KEY_CREATE_SUB_KEY, KEY_READ, KEY_WOW64_64KEY, REG_LINK};
@@ -76,14 +76,14 @@ pub(in crate::engine) fn native_name(key: &RegKey) -> io::Result<String> {
 }
 
 pub(in crate::engine) fn open_child(parent: &RegKey, part: &str, flags: u32) -> io::Result<RegKey> {
-    child(parent, part, flags, false)
+    child(parent, part, flags, None)
 }
 
 pub(in crate::engine) fn open_read(parent: &RegKey, part: &str) -> io::Result<RegKey> {
     open_child(parent, part, KEY_READ | KEY_WOW64_64KEY)
 }
 
-fn child(parent: &RegKey, part: &str, flags: u32, create: bool) -> io::Result<RegKey> {
+fn child(parent: &RegKey, part: &str, flags: u32, created: Option<&mut bool>) -> io::Result<RegKey> {
     if part.is_empty() || part.contains(['\\', '\0']) || part == "." || part == ".." {
         return Err(refused());
     }
@@ -99,11 +99,13 @@ fn child(parent: &RegKey, part: &str, flags: u32, create: bool) -> io::Result<Re
         ..Default::default()
     };
     let mut handle = HANDLE::default();
+    let mut disposition = 0;
     let status = unsafe {
-        if create { NtCreateKey(&mut handle, flags, &attributes, None, None, 0, None) }
+        if created.is_some() { NtCreateKey(&mut handle, flags, &attributes, None, None, 0, Some(&mut disposition)) }
         else { NtOpenKey(&mut handle, flags, &attributes) }
     };
     nt_result(status)?;
+    if let Some(created) = created { *created |= disposition == REG_CREATED_NEW_KEY.0; }
     let child = RegKey::predef(handle.0);
     if !same(&native_name(&child)?, &expected) {
         return Err(refused());
@@ -117,6 +119,12 @@ fn child(parent: &RegKey, part: &str, flags: u32, create: bool) -> io::Result<Re
 }
 
 pub(in crate::engine) fn open(machine: bool, path: &str, flags: u32, create: bool) -> io::Result<RegKey> {
+    let mut created = false;
+    open_path(machine, path, flags, create.then_some(&mut created))
+}
+
+pub(in crate::engine) fn open_path(machine: bool, path: &str, flags: u32, mut created: Option<&mut bool>) -> io::Result<RegKey> {
+    let create = created.is_some();
     let parts: Vec<&str> = path.split('\\').collect();
     if parts.iter().any(|part| part.is_empty() || part.contains('\0') || *part == "." || *part == "..") { return Err(refused()); }
     let traversal = KEY_READ | KEY_WOW64_64KEY | if create { KEY_CREATE_SUB_KEY } else { 0 };
@@ -148,11 +156,11 @@ pub(in crate::engine) fn open(machine: bool, path: &str, flags: u32, create: boo
                     if !same(&actual, &alias) && (machine || !same(&actual, &direct)) { return Err(refused()); }
                     next
                 }
-                Err(error) if create && error.kind() == io::ErrorKind::NotFound => child(&key, part, access, true)?,
+                Err(error) if create && error.kind() == io::ErrorKind::NotFound => child(&key, part, access, created.as_deref_mut())?,
                 Err(error) => return Err(error),
             }
         } else {
-            child(&key, part, access, create)?
+            child(&key, part, access, created.as_deref_mut())?
         };
     }
     Ok(key)

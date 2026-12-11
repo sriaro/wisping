@@ -9,7 +9,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 
 use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Storage::FileSystem::{
@@ -33,6 +33,7 @@ const READ_ATTRIBUTES: u32 = 0x80;
 const LIST_DIRECTORY: u32 = 1;
 const SHARE_READ: u32 = 1;
 const SHARE_WRITE: u32 = 2;
+const SHARE_DELETE: u32 = 4;
 const WRITE_ATTRIBUTES: u32 = 0x100;
 const WRITE_DAC: u32 = 0x0004_0000;
 const READ_CONTROL: u32 = 0x0002_0000;
@@ -440,7 +441,7 @@ pub fn newest(meta: &fs::Metadata) -> Option<SystemTime> {
 
 pub fn too_new(stamp: Option<SystemTime>, min_age_hours: u64) -> bool {
     let Some(stamp) = stamp else { return true };
-    SystemTime::now().duration_since(stamp).map(|age| age < Duration::from_secs(min_age_hours * 3600)).unwrap_or(true)
+    SystemTime::now().duration_since(stamp).map(|age| age.as_secs() / 3600 < min_age_hours).unwrap_or(true)
 }
 
 fn open_opts(access: u32, share: u32, dir: bool) -> OpenOptions {
@@ -531,6 +532,21 @@ pub struct PinnedDir {
     pins: Vec<Arc<File>>,
 }
 
+pub(super) struct DirectoryCleanup {
+    path: PathBuf,
+    original: File,
+}
+
+impl DirectoryCleanup {
+    pub(super) fn remove(self) -> io::Result<()> {
+        let parent = PinnedDir::open(self.path.parent().ok_or_else(refused_path)?)?;
+        let dir = parent.deletable_child(self.path.file_name().ok_or_else(refused_path)?)?;
+        if file_identity(dir.handle())? != file_identity(&self.original)? { return Err(refused_path()); }
+        ensure_default_stream(dir.handle())?;
+        dir.remove()
+    }
+}
+
 fn refused_path() -> io::Error {
     io::Error::other("changed")
 }
@@ -556,6 +572,38 @@ fn copy_basic_info(from: &File, to: &File) -> io::Result<()> {
     info.ChangeTime = 0;
     unsafe { SetFileInformationByHandle(HANDLE(to.as_raw_handle()), FileBasicInfo, (&info as *const FILE_BASIC_INFO).cast(), size) }
         .map_err(windows_error)
+}
+
+pub(super) fn ensure_default_stream(file: &File) -> io::Result<()> {
+    use windows::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA};
+    use windows::Win32::Storage::FileSystem::{FILE_STREAM_INFO, FileStreamInfo, GetVolumeInformationByHandleW};
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct StreamRecord {
+        next: u32,
+        name_bytes: u32,
+        sizes: [i64; 2],
+        name: [u16; 8],
+    }
+    const { assert!(std::mem::offset_of!(StreamRecord, name) == std::mem::offset_of!(FILE_STREAM_INFO, StreamName)); }
+    const NAMED_STREAMS: u32 = 0x0004_0000;
+    let handle = HANDLE(file.as_raw_handle());
+    let mut record = StreamRecord::default();
+    let extra = || io::Error::new(io::ErrorKind::Unsupported, "This item contains additional file streams.");
+    match unsafe { GetFileInformationByHandleEx(handle, FileStreamInfo, (&raw mut record).cast(), std::mem::size_of_val(&record) as u32) } {
+        Ok(()) => {
+            let primary = record.name_bytes == 14 && record.name[..7].iter().copied().eq("::$DATA".encode_utf16());
+            if record.next == 0 && (primary || record.name_bytes == 0) { Ok(()) } else { Err(extra()) }
+        }
+        Err(error) if error.code() == ERROR_HANDLE_EOF.to_hresult() => Ok(()),
+        Err(error) if error.code() == ERROR_MORE_DATA.to_hresult() || error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => Err(extra()),
+        Err(error) => {
+            let mut flags = 0;
+            unsafe { GetVolumeInformationByHandleW(handle, None, None, None, Some(&mut flags), None) }.map_err(windows_error)?;
+            if flags & NAMED_STREAMS == 0 { Ok(()) } else { Err(windows_error(error)) }
+        }
+    }
 }
 
 fn windows_error(error: windows::core::Error) -> io::Error {
@@ -664,18 +712,35 @@ fn private_descriptor(descriptor: windows::Win32::Security::PSECURITY_DESCRIPTOR
 
 impl PinnedDir {
     pub fn open(path: &Path) -> io::Result<Self> {
-        Self::walk(path, false)
+        Self::walk(path, false, None)
     }
 
     pub fn create(path: &Path) -> io::Result<Self> {
-        Self::walk(path, true)
+        Self::walk(path, true, None)
     }
 
     pub fn create_private(path: &Path) -> io::Result<Self> {
         Self::create(path)?.into_private()
     }
 
-    fn walk(path: &Path, create: bool) -> io::Result<Self> {
+    pub(super) fn migration_destination(path: &Path, created: &mut Vec<DirectoryCleanup>) -> io::Result<Self> {
+        Self::walk(path, true, Some(created))?.into_private()
+    }
+
+    pub(super) fn migration_child(&self, name: &OsStr, created: &mut Vec<DirectoryCleanup>) -> io::Result<Self> {
+        self.clone().descend(name, true, READ_ATTRIBUTES, Some(created))?.into_private()
+    }
+
+    pub(super) fn migration_directory(&self) -> io::Result<DirectoryCleanup> {
+        ensure_default_stream(self.handle())?;
+        self.cleanup_guard()
+    }
+
+    fn cleanup_guard(&self) -> io::Result<DirectoryCleanup> {
+        Ok(DirectoryCleanup { path: self.path.clone(), original: open_opts(0, SHARE_ALL, true).open(&self.path)? })
+    }
+
+    fn walk(path: &Path, create: bool, mut created: Option<&mut Vec<DirectoryCleanup>>) -> io::Result<Self> {
         let parts = path.components();
         if !path.is_absolute() || (create && parts.clone().any(|part| matches!(part, Component::ParentDir | Component::CurDir))) {
             return Err(refused_path());
@@ -696,7 +761,7 @@ impl PinnedDir {
                     let file = Self::pin(&current, None, READ_ATTRIBUTES)?;
                     dir = Some(Self { path: std::mem::take(&mut current), pins: vec![Arc::new(file)] });
                 }
-                Component::Normal(name) => dir = Some(dir.ok_or_else(refused_path)?.descend(name, create, READ_ATTRIBUTES)?),
+                Component::Normal(name) => dir = Some(dir.ok_or_else(refused_path)?.descend(name, create, READ_ATTRIBUTES, created.as_deref_mut())?),
                 _ => return Err(refused_path()),
             }
         }
@@ -755,7 +820,7 @@ impl PinnedDir {
     }
 
     pub fn child(&self, name: &OsStr, create: bool) -> io::Result<Self> {
-        self.clone().descend(name, create, READ_ATTRIBUTES)
+        self.clone().descend(name, create, READ_ATTRIBUTES, None)
     }
 
     pub fn private_child(&self, name: &OsStr) -> io::Result<Self> {
@@ -770,7 +835,7 @@ impl PinnedDir {
     }
 
     pub fn deletable_child(&self, name: &OsStr) -> io::Result<Self> {
-        self.clone().descend(name, false, READ_ATTRIBUTES | DELETE)
+        self.clone().descend(name, false, READ_ATTRIBUTES | DELETE, None)
     }
 
     pub fn under(&self, path: &Path) -> io::Result<Self> {
@@ -778,7 +843,7 @@ impl PinnedDir {
         let mut dir = self.clone();
         for part in rest.components() {
             match part {
-                Component::Normal(name) => dir = dir.descend(name, false, READ_ATTRIBUTES)?,
+                Component::Normal(name) => dir = dir.descend(name, false, READ_ATTRIBUTES, None)?,
                 _ => return Err(refused_path()),
             }
         }
@@ -792,14 +857,19 @@ impl PinnedDir {
         Ok(file)
     }
 
-    fn descend(mut self, name: &OsStr, create: bool, access: u32) -> io::Result<Self> {
+    fn descend(mut self, name: &OsStr, create: bool, access: u32, created: Option<&mut Vec<DirectoryCleanup>>) -> io::Result<Self> {
         child_name(name)?;
         self.path.push(name);
-        if create && let Err(e) = fs::create_dir(&self.path) && e.kind() != io::ErrorKind::AlreadyExists {
-            return Err(e);
-        }
+        let made = if create {
+            match fs::create_dir(&self.path) {
+                Ok(()) => true,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(error) => return Err(error),
+            }
+        } else { false };
         let file = Self::pin(&self.path, Some(self.handle()), access)?;
         self.pins.push(Arc::new(file));
+        if made && let Some(created) = created { created.push(self.cleanup_guard()?); }
         Ok(self)
     }
 
@@ -903,15 +973,28 @@ impl PinnedDir {
         })
     }
 
-    pub(super) fn copy_file_to(&self, name: &OsStr, target: &Self) -> io::Result<PendingCopy> {
-        target.copy_from(name, &mut self.read_file(name)?)
+    pub(super) fn migration_source(&self, name: &OsStr) -> io::Result<File> {
+        child_name(name)?;
+        let file = open_opts(GENERIC_READ.0, SHARE_READ | SHARE_DELETE, false).open(self.path.join(name))?;
+        self.plain_child(&file)?;
+        ensure_default_stream(&file)?;
+        Ok(file)
     }
 
-    fn copy_from(&self, name: &OsStr, source: &mut File) -> io::Result<PendingCopy> {
+    pub(super) fn copy_from(&self, name: &OsStr, source: &mut File) -> io::Result<PendingCopy> {
+        self.pending_file(name, |file| restore_contents(source, file))
+    }
+
+    pub(super) fn write_new_file(&self, name: &OsStr, contents: &[u8]) -> io::Result<()> {
+        self.pending_file(name, |file| { file.write_all(contents)?; file.sync_all() })?.commit();
+        Ok(())
+    }
+
+    fn pending_file(&self, name: &OsStr, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<PendingCopy> {
         child_name(name)?;
         let file = open_opts(GENERIC_WRITE.0 | DELETE, 0, false).create_new(true).open(self.path.join(name))?;
         let mut copy = PendingCopy { file, remove_on_drop: true };
-        if let Err(error) = self.plain_child(&copy.file).and_then(|()| restore_contents(source, &mut copy.file)) {
+        if let Err(error) = self.plain_child(&copy.file).and_then(|()| write(&mut copy.file)) {
             return Err(rollback_copies([copy], error));
         }
         Ok(copy)
@@ -935,8 +1018,9 @@ impl PinnedDir {
     pub fn backup_and_remove_file(&self, name: &OsStr, target: &Self, kept: &OsStr, seal: impl FnOnce(&Path, &mut File) -> io::Result<()>) -> io::Result<()> {
         child_name(name)?;
         child_name(kept)?;
-        let mut original = open_opts(GENERIC_READ.0, SHARE_READ | 4, false).open(self.path.join(name))?;
+        let mut original = open_opts(GENERIC_READ.0, SHARE_READ | SHARE_DELETE, false).open(self.path.join(name))?;
         self.plain_child(&original)?;
+        ensure_default_stream(&original)?;
         if original.metadata()?.permissions().readonly() {
             return Err(io::Error::other("readonly"));
         }
@@ -967,6 +1051,8 @@ impl PinnedDir {
             if path.file_name() != Some(kept) { return Err(refused_path()); }
             let deletion = reopen(&original, DELETE | READ_ATTRIBUTES, SHARE_READ)?;
             self.plain_child(&deletion)?;
+            ensure_default_stream(&deletion)?;
+            ensure_default_stream(&backup)?;
             if !same_contents(&mut original, &mut backup)? {
                 return Err(refused_path());
             }
@@ -984,6 +1070,7 @@ impl PinnedDir {
     }
 
     pub fn restore_file(&self, name: &OsStr, from: &mut File) -> io::Result<()> {
+        ensure_default_stream(from)?;
         self.copy_from(name, from)?.commit();
         Ok(())
     }
@@ -999,7 +1086,7 @@ pub(super) struct PendingCopy {
 }
 
 impl PendingCopy {
-    pub(super) fn commit(mut self) {
+    pub(super) fn commit(&mut self) {
         self.remove_on_drop = false;
     }
 
@@ -1140,9 +1227,16 @@ pub enum Removal {
     Failed,
 }
 
-pub fn remove_inside(path: &Path, fence: &Fence, min_age_hours: u64, dir: bool) -> Removal {
-    let opened = open_nofollow(path, DELETE | READ_ATTRIBUTES | WRITE_ATTRIBUTES)
-        .or_else(|e| if e.kind() == io::ErrorKind::PermissionDenied { open_nofollow(path, DELETE | READ_ATTRIBUTES) } else { Err(e) });
+#[derive(Clone, Copy)]
+pub enum RemovalTarget { File, BrokenShortcut, Directory }
+
+pub fn remove_inside(path: &Path, fence: &Fence, min_age_hours: u64, target: RemovalTarget) -> Removal {
+    let dir = matches!(target, RemovalTarget::Directory);
+    let shortcut = matches!(target, RemovalTarget::BrokenShortcut);
+    let access = DELETE | READ_ATTRIBUTES | if shortcut { GENERIC_READ.0 } else { 0 };
+    let open = |extra| open_opts(access | extra, SHARE_READ, dir).open(path);
+    let opened = open(WRITE_ATTRIBUTES)
+        .or_else(|e| if e.kind() == io::ErrorKind::PermissionDenied { open(0) } else { Err(e) });
     let file = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Removal::Gone,
@@ -1162,6 +1256,7 @@ pub fn remove_inside(path: &Path, fence: &Fence, min_age_hours: u64, dir: bool) 
     if !final_path(&file).is_some_and(|p| fence.admits(&p)) {
         return Removal::Failed;
     }
+    if shortcut && !super::shortcuts::broken_open(path, &file) { return Removal::Kept; }
     if dispose(&file, attrs & READ_ONLY != 0) { Removal::Removed(if dir { 0 } else { meta.len() }) } else { Removal::Failed }
 }
 

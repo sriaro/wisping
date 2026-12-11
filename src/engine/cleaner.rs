@@ -13,7 +13,7 @@ use winreg::RegKey;
 use winreg::enums::*;
 
 use super::data;
-use super::fsx::{self, Fence, Mask, Removal};
+use super::fsx::{self, Fence, Mask, Removal, RemovalTarget};
 use super::lock::LockExt;
 use super::pool::Scope;
 use super::registry;
@@ -479,7 +479,7 @@ impl Plan {
             (rule.any || rule.masks.iter().any(|mask| mask.matches(name.get_or_insert_with(|| entry.file_name())))).then_some(rule.age)
         }).min()?;
         ((age == 0 || !fsx::too_new(fsx::newest(metadata), age))
-            && (!self.only_broken || super::shortcuts::broken(&entry.path()))).then_some(age)
+            && (!self.only_broken || self.fence.is_some() || super::shortcuts::broken(&entry.path()))).then_some(age)
     }
 }
 
@@ -602,12 +602,12 @@ fn measure(t: &mut CleanTarget) {
     let stop = AtomicBool::new(false);
     let (plans, _, skipped) = plans(t, false, &stop);
     let walk = walk(&plans, false, &stop, |item, acc: &mut Tally| {
-        acc.bytes += item.metadata.len();
+        acc.bytes = acc.bytes.saturating_add(item.metadata.len());
         acc.count += 1;
     });
     t.scan_skipped += skipped + walk.skipped;
     for tally in walk.tallies {
-        t.bytes += tally.bytes;
+        t.bytes = t.bytes.saturating_add(tally.bytes);
         t.count += tally.count;
     }
 }
@@ -710,7 +710,7 @@ fn details(t: &CleanTarget, stop: &AtomicBool) -> Vec<Detail> {
             if remaining > 0 { append(&item.entry.file_name()); }
         }
         let slot = acc.0.entry((item.plan, rel)).or_default();
-        slot.bytes += item.metadata.len();
+        slot.bytes = slot.bytes.saturating_add(item.metadata.len());
         slot.count += 1;
     });
     if stop.load(Ordering::Relaxed) {
@@ -735,7 +735,7 @@ fn details(t: &CleanTarget, stop: &AtomicBool) -> Vec<Detail> {
         };
         let path = if leaf.is_empty() { place.clone() } else { format!("{place}\\{leaf}") };
         let slot = rows.entry((place.clone(), name)).or_default();
-        slot.0 += bytes;
+        slot.0 = slot.0.saturating_add(bytes);
         slot.1 += count;
         if slot.2.is_empty() || path < slot.2 { slot.2 = path; }
     }
@@ -743,7 +743,7 @@ fn details(t: &CleanTarget, stop: &AtomicBool) -> Vec<Detail> {
     out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)).then_with(|| a.place.cmp(&b.place)));
     if out.len() > DETAIL_ROWS {
         let rest = out.split_off(DETAIL_ROWS);
-        out.push(Detail { name: format!("{} more items", rest.len()), place: String::new(), bytes: rest.iter().map(|d| d.bytes).sum(), count: rest.iter().map(|d| d.count).sum(), path: String::new() });
+        out.push(Detail { name: format!("{} more items", rest.len()), place: String::new(), bytes: rest.iter().map(|d| d.bytes).fold(0u64, u64::saturating_add), count: rest.iter().map(|d| d.count).sum(), path: String::new() });
     }
     for p in t.reg.iter().filter(|p| reg_path_ok(p)) {
         if stop.load(Ordering::Relaxed) {
@@ -791,12 +791,13 @@ pub fn clean(t: &mut CleanTarget) {
     let (plans, refused, skipped) = plans(t, true, &stop);
     t.failed += refused.len() as u64 + skipped;
     t.fail_samples.extend(refused.iter().take(8).map(|r| r.display().to_string()));
+    let target = if t.shortcuts { RemovalTarget::BrokenShortcut } else { RemovalTarget::File };
     let walk = walk(&plans, true, &stop, |item, acc: &mut Sweep| {
         let Some(fence) = &plans[item.plan].fence else { return };
         let path = item.entry.path();
-        match fsx::remove_inside(&path, fence, item.age, false) {
+        match fsx::remove_inside(&path, fence, item.age, target) {
             Removal::Removed(n) => {
-                acc.freed += n;
+                acc.freed = acc.freed.saturating_add(n);
                 acc.removed += 1;
             }
             Removal::Failed => {
@@ -810,7 +811,7 @@ pub fn clean(t: &mut CleanTarget) {
     });
     t.failed += walk.skipped;
     for s in walk.tallies {
-        t.freed += s.freed;
+        t.freed = t.freed.saturating_add(s.freed);
         t.removed += s.removed;
         t.failed += s.failed;
         t.fail_samples.extend(s.samples);
@@ -825,7 +826,7 @@ fn prune(plans: &[Plan], mut dirs: Vec<(usize, PathBuf)>) {
     for (i, d) in dirs {
         let p = &plans[i];
         if let (Some(fence), Some(age)) = (&p.fence, p.recursive_age) {
-            let _ = fsx::remove_inside(&d, fence, age, true);
+            let _ = fsx::remove_inside(&d, fence, age, RemovalTarget::Directory);
         }
     }
 }

@@ -371,6 +371,7 @@ impl ScanBuffer {
 
 #[derive(Default)]
 struct Listing {
+    incomplete: bool,
     dirs: Vec<OsString>,
     big: Vec<ListedFile>,
     small_files: u64,
@@ -454,7 +455,7 @@ fn large_file_info(path: &Path, listed: u64, attributes: u32) -> (u64, Option<u1
     (size, Some(id))
 }
 
-fn list_dir(path: &Path, progress: &Progress) -> io::Result<Option<Listing>> {
+fn list_dir(path: &Path, progress: &Progress, count_progress: bool) -> io::Result<Option<Listing>> {
     let rd = std::fs::read_dir(path)?;
     let mut l = Listing::default();
     let mut big_bytes = 0u64;
@@ -463,7 +464,7 @@ fn list_dir(path: &Path, progress: &Progress) -> io::Result<Option<Listing>> {
             return Ok(None);
         }
         let Ok((entry, md)) = entry.and_then(|entry| entry.metadata().map(|metadata| (entry, metadata))) else {
-            progress.incomplete.store(true, Ordering::Relaxed);
+            l.incomplete = true;
             continue;
         };
         if md.file_type().is_symlink() {
@@ -489,8 +490,11 @@ fn list_dir(path: &Path, progress: &Progress) -> io::Result<Option<Listing>> {
             l.small_bytes = l.small_bytes.saturating_add(size);
         }
     }
-    progress.files.fetch_add(l.small_files.saturating_add(l.big.len() as u64), Ordering::Relaxed);
-    progress.bytes.fetch_add(l.small_bytes.saturating_add(big_bytes), Ordering::Relaxed);
+    if l.incomplete { progress.incomplete.store(true, Ordering::Relaxed); }
+    if count_progress {
+        progress.files.fetch_add(l.small_files.saturating_add(l.big.len() as u64), Ordering::Relaxed);
+        progress.bytes.fetch_add(l.small_bytes.saturating_add(big_bytes), Ordering::Relaxed);
+    }
     Ok(Some(l))
 }
 
@@ -536,7 +540,7 @@ fn work(sh: &Shared) {
             }
         };
         let _finish = FinishTask(sh);
-        let listing = match list_dir(&task.path, sh.progress) {
+        let listing = match list_dir(&task.path, sh.progress, true) {
             Ok(listing) => listing,
             Err(error) if task.node == 0 => {
                 *sh.root_error.locked() = Some(error);

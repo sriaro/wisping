@@ -186,6 +186,7 @@ pub(super) fn populate_list<T>(
     top: impl FnOnce(&[T], Option<usize>) -> Option<usize>,
     clear_missing_sel: bool,
 ) -> Vec<T> {
+    let previous = with_scroll(list, |scroll| scroll.top().map(|row| (row, scroll.frame.offset))).flatten();
     send(list, WM_SETREDRAW, 0, 0);
     send(list, LB_RESETCONTENT, 0, 0);
     let mut out = Vec::new();
@@ -199,10 +200,11 @@ pub(super) fn populate_list<T>(
     if sel.is_some() || clear_missing_sel {
         send(list, LB_SETCURSEL, sel.unwrap_or(usize::MAX), 0);
     }
-    if let Some(top_idx) = top(&out, sel) && !out.is_empty() {
-        send(list, LB_SETTOPINDEX, top_idx.min(out.len() - 1), 0);
-    }
+    let top = top(&out, sel).and_then(|row| Some(row.min(out.len().checked_sub(1)?)));
+    let offset = previous.filter(|(row, _)| Some(*row) == top).map(|(_, offset)| offset);
+    if let Some(row) = top && offset.is_none() { send(list, LB_SETTOPINDEX, row, 0); }
     send(list, WM_SETREDRAW, 1, 0);
+    if let Some(offset) = offset { set_row_scroll_offset(list, offset); }
     out
 }
 
