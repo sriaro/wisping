@@ -13,7 +13,7 @@ use super::fsx;
 const CV: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
 const CV_WOW: &str = "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Program {
     pub name: String,
     pub publisher: String,
@@ -27,7 +27,7 @@ pub struct Program {
 
 fn date_of(raw: &str) -> String {
     let r = raw.trim();
-    if r.len() == 8 && r.bytes().all(|b| b.is_ascii_digit()) {
+    if r.len() == 8 && sys::valid_stamp(&format!("{r}-000000")) {
         return format!("{}-{}-{}", &r[..4], &r[4..6], &r[6..8]);
     }
     String::new()
@@ -52,7 +52,7 @@ pub(super) fn list_all() -> Vec<Program> {
 
 fn collect(include_components: bool) -> Vec<Program> {
     let sources = [(Hive::Machine, CV), (Hive::Machine, CV_WOW), (Hive::User, CV)];
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (hive, path) in sources {
         let Ok(key) = hive.open(path) else { continue };
@@ -72,7 +72,7 @@ fn collect(include_components: bool) -> Vec<Program> {
             }
             let version = regbackup::read_string(&s, "DisplayVersion").unwrap_or_default().trim().to_string();
             let publisher = regbackup::read_string(&s, "Publisher").unwrap_or_default().trim().to_string();
-            if !seen.insert(format!("{}|{}|{}", display.to_lowercase(), version, publisher.to_lowercase())) {
+            if !include_components && !seen.insert((display.to_lowercase(), version.clone(), publisher.to_lowercase())) {
                 continue;
             }
             out.push(Program {
@@ -98,6 +98,10 @@ pub fn split_for(command: &str, per_user: bool) -> Option<(String, String)> {
     let (exe, args) = if let Some(rest) = c.strip_prefix('"') {
         let end = rest.find('"')?;
         (rest[..end].to_string(), rest[end + 1..].trim().to_string())
+    } else if let Some((name, rest)) = c.split_once(char::is_whitespace)
+        && name.eq_ignore_ascii_case("msiexec")
+    {
+        (name.to_owned(), rest.trim().to_owned())
     } else {
         let cut = registry::cut_at_ext(c, &[".exe"])?;
         let args = c[cut.len()..].trim().to_string();
@@ -133,8 +137,7 @@ fn msi_args_ok(args: &str) -> bool {
         Some("/x") | Some("/i") => words.next().unwrap_or("").to_string(),
         _ => return false,
     };
-    let guid_ok = guid.len() == 38 && guid.starts_with('{') && guid.ends_with('}') && guid[1..37].chars().all(|c| c.is_ascii_hexdigit() || c == '-');
-    guid_ok && words.all(|w| ["/qb", "/qb-", "/qb!", "/qn", "/qr", "/quiet", "/passive", "/norestart", "/promptrestart", "/forcerestart"].contains(&w))
+    super::regscan::is_guid(&guid) && words.all(|w| ["/qb", "/qb-", "/qb!", "/qn", "/qr", "/quiet", "/passive", "/norestart", "/promptrestart", "/forcerestart"].contains(&w))
 }
 
 pub const ELEVATED_USER_ENTRY: &str = "per-user uninstaller refused while elevated";
@@ -147,6 +150,7 @@ pub fn launch_uninstaller(p: &Program) -> io::Result<()> {
     if refused_elevated(p, sys::is_admin()) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, ELEVATED_USER_ENTRY));
     }
+    if !list().iter().any(|current| current == p) { return Err(io::Error::other("itemchanged")); }
     let err = || io::Error::other("nouninstaller");
     let (exe, args) = split_for(&p.command, p.user).ok_or_else(|| io::Error::other("noplain"))?;
     let exe_path = std::path::Path::new(&exe);

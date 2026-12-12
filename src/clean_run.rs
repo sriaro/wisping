@@ -7,7 +7,9 @@ use crate::i18n;
 
 pub struct Outcome {
     pub freed: u64,
+    pub removed: u64,
     pub failed: u64,
+    pub update_unchanged: bool,
     pub left: u64,
     pub scan_skipped: u64,
     pub before_skipped: u64,
@@ -15,8 +17,9 @@ pub struct Outcome {
 }
 
 pub fn apply_saved(targets: &mut [CleanTarget], ids: Vec<String>) {
+    let old_shader = ids.iter().any(|id| id == "shader");
     for target in targets {
-        target.selected = ids.contains(&target.id);
+        target.selected = ids.contains(&target.id) || (old_shader && matches!(target.id.as_str(), "directx" | "drivershader"));
     }
 }
 
@@ -26,9 +29,56 @@ pub fn selected(targets: &[CleanTarget], admin: bool) -> Vec<usize> {
     }).collect()
 }
 
+#[derive(Default, PartialEq, Eq)]
+pub struct SelectionTotals {
+    pub categories: usize,
+    pub ready: usize,
+    pub bytes: u64,
+    pub count: u64,
+    registry: u64,
+    pub complete: bool,
+    pub deferred: Option<&'static str>,
+}
+
+impl SelectionTotals {
+    pub fn collect(targets: &[CleanTarget], admin: bool) -> Self {
+        let mut total = Self { complete: true, ..Self::default() };
+        for t in targets.iter().filter(|t| t.selected && (admin || !t.needs_admin)) {
+            total.categories += 1;
+            total.complete &= t.scanned && t.scan_skipped == 0;
+            if !t.scanned {
+                if t.on_demand() && t.scan_skipped == 0 {
+                    total.deferred = Some("native.clean.summary.on_demand");
+                } else if t.delivery_pending && total.deferred.is_none() {
+                    total.deferred = Some("native.clean.summary.pending");
+                }
+                continue;
+            }
+            total.ready += usize::from(t.bytes > 0 || t.count > 0);
+            total.bytes = total.bytes.saturating_add(t.bytes);
+            total.count = total.count.saturating_add(t.count);
+            total.registry = total.registry.saturating_add(t.registry_count);
+        }
+        total
+    }
+
+    pub fn amount(&self) -> String {
+        let size = data::format_size(self.bytes);
+        if self.registry == 0 {
+            return if self.bytes == 0 && self.count > 0 { count_label(false, self.count) } else { size };
+        }
+        let values = if self.registry == 1 { i18n::get("count.registry.one") }
+            else { i18n::fmt("count.registry", &[&self.registry.to_string()]) };
+        if self.bytes == 0 && self.registry == self.count { return values; }
+        let files = if self.bytes == 0 { count_label(false, self.count.saturating_sub(self.registry)) } else { size };
+        i18n::fmt("count.mixed", &[&files, &values])
+    }
+}
+
 pub struct Confirmation {
     pub prompt: String,
     ids: Vec<String>,
+    total: SelectionTotals,
     keep_recent: bool,
     root: Arc<Path>,
 }
@@ -39,30 +89,38 @@ impl Confirmation {
         if selection.is_empty() { return None; }
         let items = || selection.iter().map(|&index| &targets[index]);
         let keep_recent = cleaner::keep_recent();
-        let complete = items().all(|target| target.scanned && target.scan_skipped == 0);
-        let mut prompt = if complete {
-            let bytes = items().map(|target| target.bytes).fold(0u64, u64::saturating_add);
-            i18n::fmt("confirm.clean.text", &[&data::format_size(bytes)])
+        let total = SelectionTotals::collect(targets, admin);
+        let mut prompt = if total.complete {
+            i18n::fmt("confirm.clean.text", &[&total.amount()])
+        } else if total.ready > 0 {
+            i18n::fmt("native.clean.partial", &[&total.amount()])
         } else {
             i18n::get("native.clean.unmeasured")
         };
-        for (warn, key) in [(!keep_recent, "confirm.allages"), (items().any(|target| target.recycle), "confirm.recycle")] {
+        for (warn, key) in [
+            (!keep_recent, "confirm.allages"),
+            (items().any(|target| target.recycle), "confirm.recycle"),
+            (items().any(|target| target.id == "updatecleanup"), "confirm.updatecleanup"),
+        ] {
             if warn { prompt.push('\n'); prompt.push_str(&i18n::get(key)); }
         }
-        Some(Self { prompt, ids: items().map(|target| target.id.clone()).collect(), keep_recent, root: data::root() })
+        Some(Self { prompt, total, ids: items().map(|target| target.id.clone()).collect(), keep_recent, root: data::root() })
     }
 
     pub fn validate(&self, targets: &[CleanTarget], admin: bool) -> Option<Vec<usize>> {
         let selection = selected(targets, admin);
         let ids = selection.iter().map(|&index| &targets[index].id);
-        (self.keep_recent == cleaner::keep_recent() && self.root == data::root() && ids.eq(&self.ids)).then_some(selection)
+        (self.keep_recent == cleaner::keep_recent() && self.root == data::root()
+            && ids.eq(&self.ids) && self.total == SelectionTotals::collect(targets, admin)).then_some(selection)
     }
 }
 
 pub fn run(targets: &mut [CleanTarget], indices: &[usize]) -> Outcome {
     let before: Vec<_> = indices.iter().map(|&i| targets[i].clone()).collect();
     cleaner::run_parallel(targets, Some(indices), cleaner::clean);
-    cleaner::run_parallel(targets, Some(indices), cleaner::scan);
+    cleaner::run_parallel(targets, Some(indices), |target| {
+        if !target.windows_estimate() { cleaner::scan(target); }
+    });
     let lines: Vec<_> = before.iter().zip(indices).map(|(before, &i)| report::Line {
         name: i18n::get(&format!("t.{}", before.id)), before, after: &targets[i],
     }).collect();
@@ -71,7 +129,9 @@ pub fn run(targets: &mut [CleanTarget], indices: &[usize]) -> Outcome {
     history::record("clean", freed, failed, indices.len() as u64);
     Outcome {
         freed,
+        removed: lines.iter().map(|line| line.after.removed).fold(0u64, u64::saturating_add),
         failed,
+        update_unchanged: lines.iter().any(|line| line.after.update_unchanged),
         left: lines.iter().map(|line| line.after.bytes).fold(0u64, u64::saturating_add),
         scan_skipped: lines.iter().map(|line| line.after.scan_skipped).fold(0u64, u64::saturating_add),
         before_skipped: before.iter().map(|target| target.scan_skipped).fold(0u64, u64::saturating_add),
@@ -87,8 +147,8 @@ pub fn cat_style(id: &str) -> (&'static str, i32) {
         "recent" => ("clock", 7),
         "shortcuts" => ("file", 3),
         "crash" => ("alert", 3),
-        "shader" => ("cpu", 2),
-        "wu" => ("download", 1),
+        "directx" | "drivershader" => ("cpu", 2),
+        "updatecleanup" | "wu" => ("download", 1),
         "do" => ("share", 5),
         "logs" => ("file", 7),
         "chrome" => ("globe", 5),
@@ -106,7 +166,7 @@ pub fn cat_style(id: &str) -> (&'static str, i32) {
         "iedata" => ("globe", 2),
         "wintools" => ("wrench", 7),
         "rdp" => ("share", 1),
-        "defender" => ("shield", 1),
+        "defenderfiles" => ("shield", 1),
         "steam" => ("zap", 1),
         "launchers" => ("zap", 5),
         "onedrive" => ("download", 1),

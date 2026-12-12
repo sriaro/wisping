@@ -95,8 +95,25 @@ pub fn parse(xml: &str) -> Parsed {
             command = text(handler, "ClassId").map(|c| format!("COM {}", c)).unwrap_or_default();
         }
     let author = block(xml, "RegistrationInfo").and_then(|r| text(r, "Author")).unwrap_or_default();
-    let enabled = block(xml, "Settings").and_then(|s| text(s, "Enabled")).map(|v| !v.eq_ignore_ascii_case("false")).unwrap_or(true);
+    let enabled = task_state(xml).unwrap_or(true);
     Parsed { command, author, enabled }
+}
+
+fn task_state(xml: &str) -> Option<bool> {
+    let settings = block(xml, "Settings")?;
+    let value = block(settings, "Enabled")?.trim();
+    if value.eq_ignore_ascii_case("true") || value == "1" { Some(true) }
+    else if value.eq_ignore_ascii_case("false") || value == "0" { Some(false) }
+    else { None }
+}
+
+fn verified_change(bytes: &[u8], command: &str, enable: bool) -> io::Result<blake3::Hash> {
+    let invalid = || io::Error::other("taskunverified");
+    let xml = decode_checked(bytes).ok_or_else(invalid)?;
+    let task = block(&xml, "Task").filter(|t| !t.contains('\0')).ok_or_else(invalid)?;
+    if parse(task).command != command { return Err(invalid()); }
+    if task_state(task).ok_or_else(invalid)? != enable { return Err(io::Error::other("the task did not change")); }
+    Ok(blake3::hash(bytes))
 }
 
 struct TaskFile {
@@ -140,7 +157,8 @@ fn windows_component(exe: &str) -> bool {
 }
 
 fn entry(file: &TaskFile) -> Option<StartupEntry> {
-    let xml = decode(&read_pinned(&file.dir, &file.name).ok()?);
+    let bytes = read_pinned(&file.dir, &file.name).ok()?;
+    let xml = decode(&bytes);
     if !xml.contains("<Task") {
         return None;
     }
@@ -151,6 +169,7 @@ fn entry(file: &TaskFile) -> Option<StartupEntry> {
     let leaf = task.rsplit('\\').next().unwrap_or(task).to_string();
     Some(StartupEntry {
         kind: StartupKind::Task,
+        task_hash: Some(blake3::hash(&bytes)),
         name: leaf.clone(),
         command: parsed.command,
         enabled: parsed.enabled,
@@ -187,7 +206,7 @@ pub(super) fn task_path(bytes: &[u8]) -> Option<String> {
 
 fn valid_task(e: &StartupEntry) -> io::Result<PathBuf> {
     let p = e.key_path.as_str();
-    if !valid_path(p) {
+    if !valid_path(p) || is_system_path(p) {
         return Err(bad_task());
     }
     let file = tasks_root().join(p.trim_start_matches('\\'));
@@ -212,11 +231,10 @@ fn schtasks(args: &[&str]) -> io::Result<()> {
 
 pub fn set_enabled(e: &mut StartupEntry, enable: bool) -> io::Result<()> {
     let file = valid_task(e)?;
+    if Some(blake3::hash(&read_task(&file)?)) != e.task_hash { return Err(io::Error::other("itemchanged")); }
     schtasks(&["/Change", "/TN", &e.key_path, if enable { "/ENABLE" } else { "/DISABLE" }])?;
-    let now = read_task(&file).map(|b| parse(&decode(&b)).enabled).unwrap_or(enable);
-    if now != enable {
-        return Err(io::Error::other("the task did not change"));
-    }
+    let bytes = read_task(&file).map_err(|_| io::Error::other("taskunverified"))?;
+    e.task_hash = Some(verified_change(&bytes, &e.command, enable)?);
     e.enabled = enable;
     data::log(&format!("task {} {}", if enable { "enabled" } else { "disabled" }, e.key_path));
     Ok(())
@@ -241,12 +259,14 @@ fn read_pinned(dir: &fsx::PinnedDir, name: &OsStr) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn backup(file: &Path, task: &str, backup_dir: &data::BackupDir, name: &OsStr) -> io::Result<(fsx::PinnedDir, fsx::PendingCopy)> {
+fn backup(file: &Path, entry: &StartupEntry, backup_dir: &data::BackupDir, name: &OsStr) -> io::Result<(fsx::PinnedDir, fsx::PendingCopy)> {
     let elevated = sys::elevation()?;
     if backup_dir.retained() && !elevated {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "needs administrator rights"));
     }
     let bytes = read_task(file)?;
+    if Some(blake3::hash(&bytes)) != entry.task_hash { return Err(io::Error::other("itemchanged")); }
+    let task = &entry.key_path;
     let target = fsx::PinnedDir::open(backup_dir)?;
     let path = target.path().join(name);
     if backup_dir.retained() && (path.to_str().is_none() || !task_path(&bytes).is_some_and(|uri| registry::target::same(&uri, task))) {
@@ -289,8 +309,10 @@ pub fn restore(xml: &Path, task: &str) -> io::Result<()> {
 pub fn delete(e: &StartupEntry, backup_dir: &data::BackupDir) -> io::Result<()> {
     let file = valid_task(e)?;
     let name = format!("task-{}.xml", e.value_name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_"));
-    let _held = backup(&file, &e.key_path, backup_dir, name.as_ref())?;
+    let _held = backup(&file, e, backup_dir, name.as_ref())?;
+    if Some(blake3::hash(&read_task(&file)?)) != e.task_hash { return Err(io::Error::other("itemchanged")); }
     schtasks(&["/Delete", "/TN", &e.key_path, "/F"])?;
+    if fsx::plain_exists(&file) != Some(false) { return Err(io::Error::other("taskunverified")); }
     data::log(&format!("task deleted {}", e.key_path));
     Ok(())
 }

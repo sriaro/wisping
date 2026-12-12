@@ -19,7 +19,7 @@ const MUI_PATH: &str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum IssueTarget {
     Registry { key: String, value: Option<String> },
-    Directory(PathBuf),
+    Directory(PathBuf, leftovers::Evidence),
 }
 
 #[derive(Clone)]
@@ -44,7 +44,7 @@ impl RegIssue {
 
     fn id(&self) -> (&'static str, IssueTarget) {
         let target = match &self.target {
-            IssueTarget::Directory(path) => IssueTarget::Directory(path.clone()),
+            IssueTarget::Directory(..) => self.target.clone(),
             IssueTarget::Registry { key, value } => IssueTarget::Registry {
                 key: key.to_lowercase(),
                 value: value.as_ref().map(|name| name.to_lowercase()),
@@ -59,7 +59,7 @@ impl RegIssue {
 
     pub fn display(&self) -> String {
         match &self.target {
-            IssueTarget::Directory(path) => path.to_str().map_or_else(|| format!("{path:?}"), str::to_owned),
+            IssueTarget::Directory(path, _) => path.to_str().map_or_else(|| format!("{path:?}"), str::to_owned),
             IssueTarget::Registry { key, value: Some(value) } => format!("{}\\{key}  [{value}]", self.hive.short_name()),
             IssueTarget::Registry { key, value: None } => format!("{}\\{key}", self.hive.short_name()),
         }
@@ -126,14 +126,7 @@ fn module_ends<'a>(text: &'a str, exts: &'a [&'a str]) -> impl Iterator<Item = u
 }
 
 pub fn missing(path: &str) -> bool {
-    if !fsx::local_drive_path(path) {
-        return false;
-    }
-    let p = Path::new(path);
-    if !p.is_absolute() {
-        return false;
-    }
-    fsx::plain_exists(p) == Some(false)
+    fsx::plain_exists(Path::new(path)) == Some(false)
 }
 
 pub fn is_leftover(kind: &str) -> bool {
@@ -187,7 +180,7 @@ fn merge(old: &[RegIssue], kinds: &[&str], mut fresh: Vec<RegIssue>) -> Vec<RegI
 
 fn allowed(i: &RegIssue) -> bool {
     let (key, value) = match &i.target {
-        IssueTarget::Directory(path) => return leftovers::allowed(path),
+        IssueTarget::Directory(path, _) => return leftovers::allowed(path),
         IssueTarget::Registry { key, value } => (key.as_str(), value),
     };
     if key.is_empty() || key.contains("..") || key.starts_with('\\') || key.ends_with('\\')
@@ -291,8 +284,8 @@ fn tray_icons(list: &mut Vec<RegIssue>) {
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) { continue; }
         let Ok(sub) = target::open_read(&key, &id) else { continue };
         let Some(raw) = regbackup::read_string(&sub, "ExecutablePath") else { continue };
-        let Some(exe) = tray_exe(&raw).filter(|e| fsx::local_drive_path(e)) else { continue };
-        if exe.to_lowercase().contains("\\windowsapps\\") || fsx::plain_exists(Path::new(&exe)) != Some(false) || !missing(&exe) { continue; }
+        let Some(exe) = tray_exe(&raw) else { continue };
+        if exe.to_lowercase().contains("\\windowsapps\\") || !missing(&exe) { continue; }
         let tip = regbackup::read_string(&sub, "InitialTooltip").unwrap_or_default();
         let detail = if tip.is_empty() { exe } else { format!("{tip} -> {exe}") };
         list.push(RegIssue::new(Hive::User, "trayicon", &format!("{TRAY_ICONS}\\{id}"), None, &detail));
@@ -305,7 +298,7 @@ fn leftover_folders(list: &mut Vec<RegIssue>) {
         list.push(RegIssue {
             hive: if l.admin { Hive::Machine } else { Hive::User },
             kind: if l.risky { "riskyleft" } else { "leftover" }.to_owned(),
-            target: IssueTarget::Directory(l.path), detail, selected: false,
+            target: IssueTarget::Directory(l.path, l.evidence), detail, selected: false,
         });
     }
 }
@@ -322,6 +315,7 @@ fn mui_cache(list: &mut Vec<RegIssue>) {
 
 pub fn fix_and_rescan(old: &[RegIssue], issues: &[RegIssue], backup_dir: &Path, errors: &mut Vec<(String, std::io::Error)>) -> (usize, Vec<RegIssue>) {
     let leftovers = issues.iter().any(|issue| is_leftover(&issue.kind));
+    if leftovers { super::startup::invalidate_cache(); }
     let kinds: Vec<_> = KINDS.into_iter().filter(|k| (leftovers && is_leftover(k)) || issues.iter().any(|i| i.kind == *k)).collect();
     let scanned = scan_kinds(&kinds);
     let live = by_target(&scanned);
@@ -358,7 +352,7 @@ pub fn fix_and_rescan(old: &[RegIssue], issues: &[RegIssue], backup_dir: &Path, 
 
 fn fix_one(i: &RegIssue, backup_dir: &Path) -> std::io::Result<()> {
     let (key_path, value) = match &i.target {
-        IssueTarget::Directory(path) => return leftovers::recycle(path),
+        IssueTarget::Directory(path, evidence) => return leftovers::recycle(path, evidence),
         IssueTarget::Registry { key, value } => (key, value),
     };
     match value {

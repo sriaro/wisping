@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use winreg::{RegKey, RegValue};
@@ -11,6 +11,7 @@ use winreg::enums::*;
 use super::data;
 use super::fileinfo;
 use super::fsx;
+use super::lock::LockExt;
 use super::regbackup::{self, Hive};
 use super::registry;
 use super::sys;
@@ -63,7 +64,7 @@ impl StartupKind {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct StartupEntry {
     pub publisher: String,
     pub system: bool,
@@ -79,6 +80,8 @@ pub struct StartupEntry {
     pub approved_sub: String,
     pub value_name: String,
     pub file_path: Option<PathBuf>,
+    pub(super) revision: Option<(fsx::FileIdentity, fsx::FileRevision)>,
+    pub(super) task_hash: Option<blake3::Hash>,
 }
 
 impl StartupEntry {
@@ -90,6 +93,18 @@ impl StartupEntry {
             && self.file_path == other.file_path
     }
 
+    fn verify_current(&self) -> io::Result<()> {
+        let current = match self.kind {
+            StartupKind::Service => super::services::current(self).as_ref() == Some(self),
+            StartupKind::Context => super::shellmenu::list().iter().any(|item| item == self),
+            StartupKind::Run | StartupKind::Folder | StartupKind::Packaged => list_windows().iter().any(|item| item == self),
+            StartupKind::Task => return Ok(()),
+            StartupKind::Advanced => return Err(io::Error::other("locked")),
+        };
+        if !current { return Err(io::Error::other("itemchanged")); }
+        Ok(())
+    }
+
     fn approved_value_name(&self) -> Option<&OsStr> {
         if self.kind == StartupKind::Folder {
             self.file_path.as_deref()?.file_name()
@@ -99,7 +114,7 @@ impl StartupEntry {
     }
 }
 
-pub fn list() -> Vec<StartupEntry> {
+fn list() -> Vec<StartupEntry> {
     let mut out = super::pool::scope(|scope| {
         let windows = scope.spawn(list_windows);
         let tasks = scope.spawn(super::tasks::list);
@@ -112,34 +127,38 @@ pub fn list() -> Vec<StartupEntry> {
         all
     });
     fileinfo::persist();
-    out.sort_by_key(|e| (e.kind.group(), e.name.to_lowercase()));
+    out.sort_by_cached_key(|e| (e.kind.group(), e.name.to_lowercase()));
     out
 }
 
-type Cached = Option<(Instant, Vec<StartupEntry>)>;
+type Cached = OnceLock<(Instant, Arc<[StartupEntry]>)>;
 
-static CACHE: OnceLock<Mutex<Cached>> = OnceLock::new();
+static CACHE: Mutex<Option<Arc<Cached>>> = Mutex::new(None);
 const CACHE_AGE: Duration = Duration::from_secs(5);
 
 pub fn invalidate_cache() {
-    if let Ok(mut cache) = CACHE.get_or_init(Default::default).lock() {
-        *cache = None;
-    }
+    *CACHE.locked() = None;
 }
 
-pub fn list_cached() -> Vec<StartupEntry> {
-    let cache = CACHE.get_or_init(Default::default);
-    if let Ok(guard) = cache.lock()
-        && let Some((at, list)) = guard.as_ref()
-        && at.elapsed() < CACHE_AGE {
-            return list.clone();
+pub(super) fn snapshot() -> Arc<[StartupEntry]> {
+    let cell = {
+        let mut cache = CACHE.locked();
+        if let Some((at, entries)) = cache.as_ref().and_then(|cell| cell.get()) {
+            if at.elapsed() < CACHE_AGE { return Arc::clone(entries); }
+            *cache = None;
         }
-    let list = list();
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), list.clone()));
-    }
-    list
+        Arc::clone(cache.get_or_insert_with(Default::default))
+    };
+    super::pool::run(move || {
+        let (_, entries) = cell.get_or_init(|| {
+            let entries = list().into();
+            (Instant::now(), entries)
+        });
+        Arc::clone(entries)
+    }).join().unwrap_or_else(|error| std::panic::resume_unwind(error))
 }
+
+pub fn list_cached() -> Vec<StartupEntry> { snapshot().to_vec() }
 
 fn list_windows() -> Vec<StartupEntry> {
     let mut out = Vec::new();
@@ -367,9 +386,7 @@ fn add_folder(out: &mut Vec<StartupEntry>, folder: &Path, hive: Hive) {
     for e in rd.flatten() {
         let path = e.path();
         let name = e.file_name();
-        if directory.read_file(&name).is_err() {
-            continue;
-        }
+        let Ok(revision) = directory.read_file(&name).and_then(|f| fsx::revision(&f)) else { continue };
         let leaf = name.to_string_lossy().into_owned();
         if leaf.eq_ignore_ascii_case("desktop.ini") {
             continue;
@@ -384,6 +401,7 @@ fn add_folder(out: &mut Vec<StartupEntry>, folder: &Path, hive: Hive) {
             approved_sub: "StartupFolder".to_string(),
             value_name: leaf,
             file_path: Some(path),
+            revision: Some(revision),
             ..Default::default()
         });
     }
@@ -402,7 +420,7 @@ fn add_packaged(out: &mut Vec<StartupEntry>) {
                 name: format!("{} / {}", short, task),
                 command: pfn.clone(),
                 enabled: state == 2 || state == 4,
-                policy: state == 3 || state == 4,
+                policy: state >= 3,
                 hive: Hive::User,
                 key_path: format!("{}\\{}\\{}", APP_DATA, pfn, task),
                 ..Default::default()
@@ -421,6 +439,7 @@ pub fn set_enabled(e: &mut StartupEntry, enable: bool) -> io::Result<()> {
     {
         return Err(io::Error::other(reason));
     }
+    e.verify_current()?;
     match e.kind {
         StartupKind::Task => return super::tasks::set_enabled(e, enable),
         StartupKind::Context => return super::shellmenu::set_enabled(e, enable),
@@ -448,6 +467,8 @@ pub fn set_enabled(e: &mut StartupEntry, enable: bool) -> io::Result<()> {
 pub fn delete(e: &StartupEntry, backup_dir: &data::BackupDir) -> io::Result<()> {
     invalidate_cache();
     if e.system { return Err(io::Error::other("system")); }
+    if e.policy { return Err(io::Error::other("policy")); }
+    e.verify_current()?;
     match e.kind {
         StartupKind::Task => return super::tasks::delete(e, backup_dir),
         StartupKind::Context => return super::shellmenu::delete(e, backup_dir),
@@ -469,7 +490,8 @@ pub fn delete(e: &StartupEntry, backup_dir: &data::BackupDir) -> io::Result<()> 
         if !elevated && e.hive == Hive::Machine {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "needs administrator rights"));
         }
-        source.backup_and_remove_file(leaf, &backup, &kept, |path, copy| {
+        source.backup_and_remove_file(leaf, &backup, &kept, |path, copy, original| {
+            if Some(fsx::revision(original)?) != e.revision { return Err(io::Error::other("itemchanged")); }
             if !elevated {
                 return Ok(());
             }
@@ -483,6 +505,7 @@ pub fn delete(e: &StartupEntry, backup_dir: &data::BackupDir) -> io::Result<()> 
     } else {
         let key = e.hive.open_write(&e.key_path)?;
         regbackup::export_open_value(e.hive, &e.key_path, &key, &e.value_name, backup_dir)?;
+        if regbackup::read_string(&key, &e.value_name).as_ref() != Some(&e.command) { return Err(io::Error::other("itemchanged")); }
         key.delete_value(&e.value_name)?;
     }
     if !e.approved_sub.is_empty()

@@ -655,6 +655,7 @@ dependencies = [
  "blake3",
  "resvg",
  "windows",
+ "windows-core",
  "winreg",
  "winresource",
 ]

@@ -23,10 +23,11 @@ pub fn write_clean(lines: &[Line]) -> Option<PathBuf> {
     let _ = write!(out,
         "{HEADER}{:04}-{:02}-{:02} {:02}:{:02}:{:02}\r\n\r\n\
          How cleaning works\r\n\
-         - Only files inside the locations listed below are deleted, with the masks shown.\r\n\
+         - File rules use the locations and masks shown below.\r\n\
+         - Windows Disk Cleanup provides estimates without file counts. Reclaimed space is checked against a new estimate.\r\n\
          - Temp locations keep every file newer than the age shown. Junctions and symbolic links are never followed.\r\n\
          - Files are deleted for good (not moved to the Recycle Bin). Files in use are skipped.\r\n\
-         - After cleaning, every selected location is scanned again; the remaining size below is that new scan, not an estimate.\r\n\r\n",
+         - Remaining sizes come from a new scan after cleaning.\r\n\r\n",
         s.year, s.month, s.day, s.hour, s.minute, s.second);
     let (mut before_bytes, mut before_count, mut freed, mut failed, mut left, mut left_count, mut scan_before, mut scan_after) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     for l in lines {
@@ -40,7 +41,7 @@ pub fn write_clean(lines: &[Line]) -> Option<PathBuf> {
         scan_after = scan_after.saturating_add(l.after.scan_skipped);
     }
     let _ = write!(out,
-        "Totals\r\n  Before: {} in {} files\r\n  Deleted: {}\r\n  Skipped or failed: {} entries\r\n  Left after a new scan: {} in {} files\r\n\r\n",
+        "Totals\r\n  Before: {} ({} counted items)\r\n  Freed: {}\r\n  Skipped or failed: {} entries\r\n  Left after a new scan: {} ({} counted items)\r\n\r\n",
         data::format_size(before_bytes), before_count, data::format_size(freed), failed, data::format_size(left), left_count);
     if scan_before > 0 || scan_after > 0 {
         let _ = write!(out, "Incomplete scans\r\n  Unreadable entries before cleaning: {}\r\n  Unreadable entries after cleaning: {}\r\n\r\n", scan_before, scan_after);
@@ -48,6 +49,19 @@ pub fn write_clean(lines: &[Line]) -> Option<PathBuf> {
     let admin = sys::is_admin();
     for l in lines {
         let _ = write!(out, "[{}]\r\n", l.name);
+        if l.before.windows_estimate() {
+            let amount = |t: &CleanTarget| if t.scanned { data::format_size(t.bytes) } else { "Unavailable".to_owned() };
+            let _ = write!(out,
+                "  Managed by Windows Disk Cleanup\r\n  Estimated before: {}\r\n  Estimated space reclaimed: {}\r\n  Skipped or failed: {}\r\n  Estimated after: {}\r\n",
+                amount(l.before), data::format_size(l.after.freed), l.after.failed, amount(l.after));
+            if l.after.update_unchanged {
+                out.push_str("  Windows completed the request. The estimate did not change. No space was counted for this category.\r\n");
+            }
+            continue;
+        }
+        if l.before.is_delivery() {
+            out.push_str("  Location: Windows Delivery Optimization cache (completed, unpinned files only)\r\n");
+        }
         if l.before.recycle {
             out.push_str("  Location: Recycle Bin of every drive (emptied through Windows)\r\n");
         }

@@ -126,11 +126,15 @@ fn check_key_path(hive: Hive, path: &str) -> io::Result<()> {
 pub fn export_key(hive: Hive, path: &str, dir: &Path) -> io::Result<()> {
     check_key_path(hive, path)?;
     let tree = target::Tree::open(hive.open(path)?, KEY_READ | KEY_WOW64_64KEY)?;
-    publish(dir, &tree_snapshot(hive, path, &tree)?)
+    export_tree(hive, path, &tree, dir)
 }
 
 pub(super) fn export_tree(hive: Hive, path: &str, tree: &target::Tree, dir: &Path) -> io::Result<()> {
-    publish(dir, &tree_snapshot(hive, path, tree)?)
+    let snapshot = tree_snapshot(hive, path, tree)?;
+    publish(dir, &snapshot)?;
+    let current = target::Tree::open(hive.open(path)?, KEY_READ | KEY_WOW64_64KEY)?;
+    if tree_snapshot(hive, path, &current)? != snapshot { return Err(io::Error::other("itemchanged")); }
+    Ok(())
 }
 
 fn tree_snapshot(hive: Hive, path: &str, tree: &target::Tree) -> io::Result<String> {
@@ -239,5 +243,8 @@ pub(super) fn export_open_value(hive: Hive, key_path: &str, key: &RegKey, value_
     }
     let line = value_line(value_name, &raw.vtype, &raw.bytes)?;
     let text = format!("Windows Registry Editor Version 5.00\r\n\r\n[{}\\{}]\r\n{}\r\n", hive.long_name(), key_path, line);
-    publish(dir, &text)
+    publish(dir, &text)?;
+    let current = key.get_raw_value(value_name)?;
+    if current.vtype != raw.vtype || current.bytes != raw.bytes { return Err(io::Error::other("itemchanged")); }
+    Ok(())
 }

@@ -71,7 +71,16 @@ impl Startup {
 
     pub fn replace_entry(&mut self, entry: StartupEntry) -> Option<usize> {
         let index = self.entries.iter().position(|item| item.same_target(&entry));
-        if let Some(index) = index { self.entries[index] = entry; }
+        if let Some(index) = index {
+            if entry.kind == StartupKind::Context && !entry.value_name.is_empty() {
+                for alias in &mut self.entries {
+                    if alias.kind == StartupKind::Context && alias.value_name.eq_ignore_ascii_case(&entry.value_name) {
+                        alias.enabled = entry.enabled;
+                    }
+                }
+            }
+            self.entries[index] = entry;
+        }
         self.update_summary();
         index
     }

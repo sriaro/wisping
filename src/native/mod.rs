@@ -61,6 +61,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, PCWSTR, Result, w};
 
+use crate::engine::cleaner::{CleanTarget, ScanScope};
 use crate::engine::{self, diskmap::{self, Analysis, AnalysisResult, Progress, Snapshot}};
 use crate::{action_error, backup_actions, clean_run, i18n, maintenance, program_catalog};
 use self::backups::{BackupPage, BackupView, DataItem, Item as BackupItem, Tab};
@@ -388,7 +389,7 @@ enum Completed {
     Drives(Vec<engine::drives::Drive>),
     CleanScan(CleanScan),
     CleanApply(Vec<engine::cleaner::CleanTarget>, clean_run::Outcome, Vec<engine::drives::Drive>),
-    CleanDetails(Vec<engine::cleaner::Detail>),
+    CleanDetails(Vec<engine::cleaner::Detail>, Option<Box<CleanTarget>>),
     StartupScan(Vec<engine::startup::StartupEntry>),
     StartupToggle(engine::startup::StartupEntry, io::Result<()>),
     StartupRemove(io::Result<Vec<engine::startup::StartupEntry>>),
@@ -498,6 +499,7 @@ struct App {
     startup_page: StartupPage,
     startup: Startup,
     startup_preload: Option<Receiver<Vec<engine::startup::StartupEntry>>>,
+    delivery_scan: Option<Receiver<CleanTarget>>,
     registry_page: RegistryPage,
     registry: Registry,
     program_page: ProgramPage,
@@ -576,7 +578,7 @@ impl App {
         let palette = Palette::current(dark);
         let brushes = ControlBrushes::new(&palette);
         let mut app = Self {
-            hwnd, controls, navigation, overview, cleaner, backup_view, startup_page, startup: Startup::default(), startup_preload: None,
+            hwnd, controls, navigation, overview, cleaner, backup_view, startup_page, startup: Startup::default(), startup_preload: None, delivery_scan: None,
             registry_page, registry: Registry::default(),
             program_page, programs: program_catalog::Catalog::default(), program_status: String::new(),
             tools_page, tools: Vec::new(), backups: BackupPage::default(), toast: toast::Toast::default(), dialog: dialog::Dialog::default(), pending_error: None, pending_notice: None, followup: None,
@@ -1223,7 +1225,7 @@ impl App {
         self.mark_dirty();
         match page {
             Page::Overview => self.enter_overview(),
-            Page::Clean if !self.cleaner.has_scan() => self.analyze_clean(false),
+            Page::Clean if !self.cleaner.has_scan() => self.analyze_clean(ScanScope::Cleaner),
             Page::Startup if !self.startup.loaded && self.startup_preload.is_none() => self.startup_command(startup::REFRESH),
             Page::Registry if !self.registry.loaded => self.registry_command(registry::SCAN),
             Page::Programs if !self.programs.loaded => self.program_command(programs::REFRESH),
@@ -1236,7 +1238,7 @@ impl App {
     }
 
     fn enter_overview(&mut self) {
-        if self.job.is_none() && (!self.cleaner.has_scan() || !self.registry.loaded) { self.analyze_clean(true); } else { self.refresh_drives(); }
+        if self.job.is_none() && (!self.cleaner.has_scan() || !self.registry.loaded) { self.analyze_clean(ScanScope::Overview); } else { self.refresh_drives(); }
     }
 
     fn refresh_drives(&mut self) {
@@ -1444,16 +1446,25 @@ impl App {
         true
     }
 
-    fn analyze_clean(&mut self, full: bool) {
+    fn analyze_clean(&mut self, scope: ScanScope) {
         if self.job.is_some() { return; }
+        let full = scope == ScanScope::Overview;
         let mut targets = self.cleaner.targets.clone();
+        if scope != ScanScope::Recent && self.delivery_scan.is_none()
+            && let Some(mut target) = targets.iter().find(|t| t.is_delivery()).cloned()
+        {
+            self.delivery_scan = self.worker_event.spawn(move || {
+                engine::cleaner::scan(&mut target);
+                target
+            }).ok();
+        }
         let preload = if full { self.startup_preload.take() } else { None };
         let message = if self.page == Page::Overview { "hero.busy.text" } else { "status.analyzing" };
         self.launch(JobKind::CleanScan, i18n::get_ref(message), move || {
             let registry = full.then(|| engine::pool::run(engine::registry::run));
             let startup = (full && preload.is_none()).then(|| engine::pool::run(engine::startup::list_cached));
             let targets = catch_unwind(AssertUnwindSafe(|| {
-                engine::cleaner::run_parallel(&mut targets, None, engine::cleaner::scan);
+                engine::cleaner::analyze(&mut targets, scope);
                 targets
             })).ok();
             let startup = match preload {
@@ -1467,8 +1478,20 @@ impl App {
         });
     }
 
+    fn collect_delivery(pending: &mut Option<Receiver<CleanTarget>>, targets: &mut [CleanTarget]) -> bool {
+        if !targets.iter().any(|t| t.delivery_pending) {
+            *pending = None;
+            return false;
+        }
+        let result = pending.as_ref().map_or(Err(TryRecvError::Disconnected), Receiver::try_recv);
+        if matches!(result, Err(TryRecvError::Empty)) { return false; }
+        *pending = None;
+        engine::cleaner::receive_delivery(targets, result.ok());
+        true
+    }
+
     fn finish_clean_scan(&mut self, outcome: std::result::Result<Completed, TryRecvError>) {
-        let Ok(Completed::CleanScan(result)) = outcome else {
+        let Ok(Completed::CleanScan(mut result)) = outcome else {
             if self.page == Page::Overview {
                 self.set_overview_status(overview::OverviewStatus::Key("msg.failed"));
             } else {
@@ -1477,6 +1500,7 @@ impl App {
             self.sync_controls();
             return;
         };
+        if let Some(targets) = &mut result.targets { Self::collect_delivery(&mut self.delivery_scan, targets); }
         let skipped = result.targets.as_ref().map_or(0, |targets| targets.iter().fold(0u64, |total, target| total.saturating_add(target.scan_skipped)));
         if let Some(targets) = result.targets { self.cleaner.finish_scan(targets); }
         if let Some(entries) = result.startup { self.startup.update(entries); }
@@ -1512,7 +1536,11 @@ impl App {
             self.change_page(Page::Clean);
             if self.job.is_some() { return; }
         }
+        let delivery = if selected.iter().any(|&i| targets[i].is_delivery()) { self.delivery_scan.take() } else { None };
         self.launch(JobKind::CleanApply, &i18n::get("status.cleaning"), move || {
+            if let Some(task) = delivery {
+                engine::cleaner::receive_delivery(&mut targets, task.recv().ok());
+            }
             let unmeasured: Vec<_> = selected.iter().copied().filter(|&i| !targets[i].scanned).collect();
             if !unmeasured.is_empty() {
                 engine::cleaner::run_parallel(&mut targets, Some(&unmeasured), engine::cleaner::scan);
@@ -1525,6 +1553,11 @@ impl App {
             engine::data::flush();
             Completed::CleanApply(targets, result, engine::drives::fixed())
         });
+        if self.job.is_none() && self.delivery_scan.is_none() && self.cleaner.targets.iter().any(|t| t.delivery_pending) {
+            engine::cleaner::receive_delivery(&mut self.cleaner.targets, None);
+            self.cleaner.rebuild();
+            self.row_buffer.clear_sprites();
+        }
     }
 
     fn clean_modal(&self) -> bool {
@@ -1608,7 +1641,7 @@ impl App {
         }
         if self.job.is_some() { return; }
         match id {
-            clean::ANALYZE => self.analyze_clean(true),
+            clean::ANALYZE => self.analyze_clean(ScanScope::Cleaner),
             clean::SAFE => {
                 self.row_buffer.clear_sprites();
                 self.cleaner.select_safe();
@@ -1618,12 +1651,12 @@ impl App {
                 self.cleaner.toggle();
             }
             clean::AGE => {
-                if self.cleaner.age() { self.analyze_clean(false); }
+                if self.cleaner.age() { self.analyze_clean(ScanScope::Recent); }
                 self.mark_dirty();
             }
             clean::LIST => {
                 let animate = self.animates();
-                let Some((index, target)) = self.cleaner.detail_source(animate, Instant::now()) else { return; };
+                let Some((index, mut target)) = self.cleaner.detail_source(animate, Instant::now()) else { return; };
                 self.finish_page_animation(false);
                 self.refresh_clean_view(true);
                 if animate {
@@ -1634,7 +1667,9 @@ impl App {
                 let cancel = Arc::new(AtomicBool::new(false));
                 let worker_cancel = cancel.clone();
                 self.launch(JobKind::CleanDetails(index, cancel), i18n::get_ref("status.analyzing"), move || {
-                    Completed::CleanDetails(engine::cleaner::details_until(&target, &worker_cancel))
+                    if target.on_demand() && !worker_cancel.load(Ordering::Relaxed) { engine::cleaner::scan(&mut target); }
+                    let rows = engine::cleaner::details_until(&target, &worker_cancel);
+                    Completed::CleanDetails(rows, target.on_demand().then(|| Box::new(target)))
                 });
                 if self.job.is_none() {
                     self.cleaner.fail_details(index);
@@ -2099,6 +2134,13 @@ impl App {
             }
             Ok(Completed::BackupScan(mut page, outcome, reload)) => {
                 page.tab = self.backups.tab;
+                if self.backups.location_changed(&page) {
+                    self.delivery_scan = None;
+                    self.cleaner.reset_location(self.backups.selection_changed(&page));
+                    self.registry = Registry::default();
+                    self.overview.dismiss_warning(false);
+                    self.row_buffer.clear_sprites();
+                }
                 list_changed = reload || !self.backups.same_data(&page);
                 if list_changed {
                     self.backups = page;
@@ -2107,7 +2149,7 @@ impl App {
                 if reload {
                     self.startup.invalidate();
                     engine::startup::invalidate_cache();
-                    self.startup_preload = self.worker_event.spawn(engine::startup::list).ok();
+                    self.startup_preload = self.worker_event.spawn(engine::startup::list_cached).ok();
                 }
                 self.report_notice(outcome);
                 if list_changed { self.mark_dirty(); }
@@ -2297,6 +2339,16 @@ impl App {
     fn tick(&mut self) {
         self.finish_startup_preload();
         self.tick_disk();
+        self.tick_job();
+        if self.job.is_none() && Self::collect_delivery(&mut self.delivery_scan, &mut self.cleaner.targets) {
+            self.cleaner.refresh_scan();
+            self.row_buffer.clear_sprites();
+            if self.page == Page::Clean { self.refresh_clean_view(true); }
+            else if self.page == Page::Overview { self.sync_controls(); }
+        }
+    }
+
+    fn tick_job(&mut self) {
         let Some(job) = &self.job else { return };
         let outcome = job.rx.try_recv();
         if matches!(outcome, Err(TryRecvError::Empty)) { return; }
@@ -2318,8 +2370,11 @@ impl App {
                     self.overview.update(drives);
                     self.show_controls();
                 }
-                (JobKind::CleanDetails(index, cancel), Ok(Completed::CleanDetails(rows))) => {
-                    if !cancel.load(Ordering::Relaxed) { self.cleaner.show_details(index, rows); }
+                (JobKind::CleanDetails(index, cancel), Ok(Completed::CleanDetails(rows, estimate))) => {
+                    if !cancel.load(Ordering::Relaxed) {
+                        if estimate.is_some() { self.row_buffer.clear_sprites(); }
+                        self.cleaner.show_details(index, rows, estimate);
+                    }
                 }
                 (JobKind::CleanDetails(index, _), _) => self.cleaner.fail_details(index),
                 _ => { self.cleaner.set_status(i18n::get("msg.failed")); }
@@ -3474,7 +3529,7 @@ impl App {
             clean::ANALYZE..=clean::REPORT if note == BN_CLICKED => self.clean_command(id),
             REFRESH_DRIVES if note == BN_CLICKED => self.refresh_drives(),
             OPEN_DRIVE if note == BN_CLICKED => self.open_drive(),
-            SCAN_ALL if note == BN_CLICKED && self.page == Page::Overview => self.analyze_clean(true),
+            SCAN_ALL if note == BN_CLICKED && self.page == Page::Overview => self.analyze_clean(ScanScope::Overview),
             CLEAN_CARD | REGISTRY_CARD | STARTUP_CARD if note == BN_CLICKED => {
                 self.request_page([Page::Clean, Page::Registry, Page::Startup][usize::from(id - CLEAN_CARD)]);
             }
@@ -3764,7 +3819,7 @@ fn run() -> Result<()> {
             engine::sys::set_caption_dark(hwnd, app.dark);
             app.update_acrylic();
             app.navigation.sync(Page::Overview, true);
-            app.startup_preload = app.worker_event.spawn(engine::startup::list).ok();
+            app.startup_preload = app.worker_event.spawn(engine::startup::list_cached).ok();
             if app.page != Page::Overview { app.change_page(Page::Overview); }
             app.worker_event.clone()
         }).unwrap();

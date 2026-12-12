@@ -141,20 +141,14 @@ pub enum Mask {
 
 impl Mask {
     pub fn new(mask: &str) -> Mask {
+        if mask == "*" { return Mask::Any; }
         if mask.is_ascii() && !mask.contains('?') {
-            let m = mask.to_ascii_lowercase().into_bytes();
-            let stars: Vec<usize> = m.iter().enumerate().filter(|(_, b)| **b == b'*').map(|(i, _)| i).collect();
-            match stars.as_slice() {
-                [] => return Mask::Exact(m.into()),
-                [at] => {
-                    let (head, tail) = (&m[..*at], &m[at + 1..]);
-                    return match (head.is_empty(), tail.is_empty()) {
-                        (true, true) => Mask::Any,
-                        (false, true) => Mask::Prefix(head.into()),
-                        (true, false) => Mask::Suffix(tail.into()),
-                        _ => Mask::Around(head.into(), tail.into()),
-                    };
-                }
+            let lower = |s: &str| s.as_bytes().to_ascii_lowercase().into_boxed_slice();
+            match mask.split_once('*') {
+                None => return Mask::Exact(lower(mask)),
+                Some((head, "")) => return Mask::Prefix(lower(head)),
+                Some(("", tail)) if !tail.contains('*') => return Mask::Suffix(lower(tail)),
+                Some((head, tail)) if !tail.contains('*') => return Mask::Around(lower(head), lower(tail)),
                 _ => {}
             }
         }
@@ -214,18 +208,26 @@ pub fn has_wildcard(text: &str) -> bool {
 }
 
 static DRIVE_EPOCH: OnceLock<Instant> = OnceLock::new();
-static DRIVE_CACHE: AtomicU64 = AtomicU64::new(0);
+static DRIVE_CACHE: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum PathState {
-    Present,
+    Directory,
+    File,
+    Other,
     Missing,
     Refused,
     Unreadable,
 }
 
+#[derive(Default)]
+struct PathCache {
+    states: HashMap<PathBuf, PathState>,
+    patterns: HashMap<PathBuf, (Vec<PathBuf>, u64)>,
+}
+
 thread_local! {
-    static PATH_CACHE: RefCell<Option<HashMap<PathBuf, PathState>>> = const { RefCell::new(None) };
+    static PATH_CACHE: RefCell<Option<PathCache>> = const { RefCell::new(None) };
 }
 
 pub fn with_path_cache<R>(f: impl FnOnce() -> R) -> R {
@@ -240,7 +242,7 @@ pub fn with_path_cache<R>(f: impl FnOnce() -> R) -> R {
     let install = PATH_CACHE.with(|c| {
         let mut slot = c.borrow_mut();
         if slot.is_none() {
-            *slot = Some(HashMap::new());
+            *slot = Some(PathCache::default());
             true
         } else {
             false
@@ -256,20 +258,13 @@ pub fn local_drive_path(path: &str) -> bool {
     if !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')) {
         return false;
     }
-    let bit = 1u64 << (b[0].to_ascii_uppercase() - b'A');
-    let start = DRIVE_EPOCH.get_or_init(Instant::now);
-    let bucket = ((start.elapsed().as_secs() / 3) % 4095) + 1;
-    let state = DRIVE_CACHE.load(Ordering::Acquire);
-    if (state >> 52) == bucket && ((state >> 26) & bit) != 0 {
-        return (state & bit) != 0;
-    }
+    let cached = &DRIVE_CACHE[(b[0].to_ascii_uppercase() - b'A') as usize];
+    let bucket = DRIVE_EPOCH.get_or_init(Instant::now).elapsed().as_secs() / 3 + 1;
+    let state = cached.load(Ordering::Relaxed);
+    if state >> 1 == bucket { return state & 1 != 0; }
     let root = [b[0] as u16, b':' as u16, b'\\' as u16, 0];
     let is_local = matches!(unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }, 2 | 3 | 5 | 6);
-    let _ = DRIVE_CACHE.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-        let base = if (cur >> 52) == bucket { cur } else { bucket << 52 };
-        let known = base | (bit << 26);
-        Some(if is_local { known | bit } else { known & !bit })
-    });
+    cached.store((bucket << 1) | u64::from(is_local), Ordering::Relaxed);
     is_local
 }
 
@@ -286,66 +281,48 @@ pub fn norm_key(path: &Path) -> Option<String> {
     Some(text.to_lowercase())
 }
 
-fn check_plain_meta(meta: io::Result<fs::Metadata>) -> Result<Option<fs::Metadata>, PathState> {
-    match meta {
-        Ok(m) if !attrs_reparse(m.file_attributes()) => Ok(Some(m)),
-        Ok(_) => Err(PathState::Refused),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(PathState::Unreadable),
-    }
+fn observe(path: &Path, entry: Option<&fs::DirEntry>, reuse: bool) -> PathState {
+    PATH_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if reuse && let Some(state) = cache.as_ref().and_then(|c| c.states.get(path)) { return *state; }
+        let state = match entry.map_or_else(|| fs::symlink_metadata(path), fs::DirEntry::metadata) {
+            Ok(meta) if attrs_reparse(meta.file_attributes()) => PathState::Refused,
+            Ok(meta) if meta.is_dir() => PathState::Directory,
+            Ok(meta) if meta.is_file() => PathState::File,
+            Ok(_) => PathState::Other,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => PathState::Missing,
+            Err(_) => PathState::Unreadable,
+        };
+        if let Some(cache) = cache.as_mut() { cache.states.insert(path.to_owned(), state); }
+        state
+    })
 }
 
-fn meta_state<T>(res: &Result<Option<T>, PathState>) -> PathState {
-    match res {
-        Ok(Some(_)) => PathState::Present,
-        Ok(None) => PathState::Missing,
-        Err(e) => *e,
-    }
-}
-
-fn plain_meta(path: &Path) -> Result<Option<fs::Metadata>, PathState> {
-    if !path.is_absolute() || !local_drive_path(&path.to_string_lossy()) {
-        return Err(PathState::Refused);
-    }
-    let mut chain: Vec<&Path> = path.ancestors().collect();
-    chain.reverse();
-    let (&leaf, ancestors) = chain.split_last().ok_or(PathState::Refused)?;
-    for &part in ancestors {
-        let state = PATH_CACHE.with(|c| c.borrow().as_ref().and_then(|p| p.get(part).copied())).unwrap_or_else(|| {
-            let s = meta_state(&check_plain_meta(fs::symlink_metadata(part)));
-            cache_path_state(part, s);
-            s
-        });
-        match state {
-            PathState::Present => {}
-            PathState::Missing => return Ok(None),
-            error => return Err(error),
+fn plain_state(path: &Path) -> PathState {
+    if !path.is_absolute() || !local_drive_path(&path.to_string_lossy()) { return PathState::Refused; }
+    let parents: Vec<_> = path.ancestors().skip(1).collect();
+    for part in parents.into_iter().rev() {
+        match observe(part, None, true) {
+            PathState::Directory | PathState::File | PathState::Other => {}
+            state => return state,
         }
     }
-    let res = check_plain_meta(fs::symlink_metadata(leaf));
-    cache_path_state(leaf, meta_state(&res));
-    res
+    observe(path, None, false)
 }
 
-fn cache_path_state(path: &Path, state: PathState) {
-    PATH_CACHE.with(|cache| {
-        if let Some(paths) = cache.borrow_mut().as_mut() {
-            paths.insert(path.to_path_buf(), state);
-        }
-    });
+fn plain_matches(path: &Path, kind: Option<PathState>) -> Option<bool> {
+    match plain_state(path) {
+        PathState::Refused | PathState::Unreadable => None,
+        PathState::Missing => Some(false),
+        state => Some(kind.is_none_or(|wanted| state == wanted)),
+    }
 }
 
-pub fn plain_exists(path: &Path) -> Option<bool> {
-    plain_meta(path).ok().map(|metadata| metadata.is_some())
-}
+pub fn plain_exists(path: &Path) -> Option<bool> { plain_matches(path, None) }
 
-pub fn plain_file(path: &Path) -> Option<bool> {
-    plain_meta(path).ok().map(|metadata| metadata.is_some_and(|metadata| metadata.is_file()))
-}
+pub fn plain_file(path: &Path) -> Option<bool> { plain_matches(path, Some(PathState::File)) }
 
-pub fn plain_dir(path: &Path) -> Option<bool> {
-    plain_meta(path).ok().map(|metadata| metadata.is_some_and(|metadata| metadata.is_dir()))
-}
+pub fn plain_dir(path: &Path) -> Option<bool> { plain_matches(path, Some(PathState::Directory)) }
 
 fn split_parent(path: &Path) -> io::Result<(&Path, &OsStr)> {
     Ok((path.parent().ok_or_else(refused_path)?, path.file_name().ok_or_else(refused_path)?))
@@ -359,34 +336,47 @@ pub fn open_plain(path: &Path) -> io::Result<File> {
     PinnedDir::open(parent)?.read_file(name)
 }
 
+fn directory_state(path: &Path, entry: Option<&fs::DirEntry>) -> PathState {
+    if !path.is_absolute() || !local_drive_path(&path.to_string_lossy()) { return PathState::Refused; }
+    if PATH_CACHE.with(|c| c.borrow().is_some()) { observe(path, entry, true) } else { plain_state(path) }
+}
+
 pub fn expand_dirs(pattern: &str) -> (Vec<PathBuf>, u64) {
     let path = PathBuf::from(expand_env(pattern));
     let mut base = PathBuf::new();
-    let mut segments: Vec<String> = Vec::new();
+    let mut segments = Vec::new();
     for component in path.components() {
         match component {
             Component::Prefix(prefix) => base.push(prefix.as_os_str()),
             Component::RootDir => base.push("\\"),
-            Component::Normal(segment) => segments.push(segment.to_string_lossy().into_owned()),
+            Component::Normal(segment) if !segment.as_encoded_bytes().contains(&b':') => segments.push(segment),
             _ => return (Vec::new(), 0),
         }
     }
     if !base.has_root() || !local_drive_path(&base.to_string_lossy()) {
         return (Vec::new(), 0);
     }
+    let mut prefix = base.clone();
     let mut current = vec![base];
     let mut skipped = 0;
     for segment in segments {
+        if current.is_empty() { break; }
+        prefix.push(segment);
         let mut next = Vec::new();
-        let mut include = |path: PathBuf, skipped: &mut u64| {
-            match plain_meta(&path) {
-                Ok(Some(metadata)) if metadata.is_dir() => next.push(path),
-                Err(PathState::Unreadable) => *skipped += 1,
+        let mut include = |path: PathBuf, entry: Option<&fs::DirEntry>, skipped: &mut u64| {
+            match directory_state(&path, entry) {
+                PathState::Directory => next.push(path),
+                PathState::Unreadable => *skipped += 1,
                 _ => {}
             }
         };
-        if has_wildcard(&segment) {
-            let mask = Mask::new(&segment);
+        let text = segment.to_string_lossy();
+        if has_wildcard(&text) {
+            if let Some(cached) = PATH_CACHE.with(|c| c.borrow().as_ref().and_then(|cache| cache.patterns.get(&prefix).cloned())) {
+                (current, skipped) = cached;
+                continue;
+            }
+            let mask = Mask::new(&text);
             for path in &current {
                 let entries = match fs::read_dir(path) {
                     Ok(entries) => entries,
@@ -399,15 +389,20 @@ pub fn expand_dirs(pattern: &str) -> (Vec<PathBuf>, u64) {
                 };
                 for entry in entries {
                     match entry {
-                        Ok(entry) if mask.matches(&entry.file_name()) => include(entry.path(), &mut skipped),
+                        Ok(entry) if mask.matches(&entry.file_name()) => include(entry.path(), Some(&entry), &mut skipped),
                         Err(_) => skipped += 1,
                         _ => {}
                     }
                 }
             }
+            PATH_CACHE.with(|c| {
+                if let Some(cache) = c.borrow_mut().as_mut() {
+                    cache.patterns.insert(prefix.clone(), (next.clone(), skipped));
+                }
+            });
         } else {
             for path in &current {
-                include(path.join(&segment), &mut skipped);
+                include(path.join(segment), None, &mut skipped);
             }
         }
         current = next;
@@ -624,6 +619,10 @@ fn windows_error(error: windows::core::Error) -> io::Error {
 
 pub(super) type FileIdentity = (u64, [u8; 16]);
 
+pub(super) fn revision(file: &File) -> io::Result<(FileIdentity, FileRevision)> {
+    Ok((file_identity(file)?, FileRevision::of(&file.metadata()?)))
+}
+
 pub(super) fn file_identity(file: &File) -> io::Result<FileIdentity> {
     identity(HANDLE(file.as_raw_handle()))
 }
@@ -635,10 +634,14 @@ fn identity(handle: HANDLE) -> io::Result<FileIdentity> {
     Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
-pub(super) fn linked_file_identity(file: &File) -> io::Result<Option<FileIdentity>> {
+fn link_count(file: &File) -> io::Result<u32> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(windows_error)?;
-    if info.nNumberOfLinks > 1 { file_identity(file).map(Some) } else { Ok(None) }
+    Ok(info.nNumberOfLinks)
+}
+
+pub(super) fn linked_file_identity(file: &File) -> io::Result<Option<FileIdentity>> {
+    if link_count(file)? > 1 { file_identity(file).map(Some) } else { Ok(None) }
 }
 
 pub(super) fn remove_open_file(file: File) -> io::Result<()> {
@@ -831,6 +834,10 @@ impl PinnedDir {
         status.is_ok() && !descriptor.0.is_null() && private_descriptor(descriptor, &users)
     }
 
+    pub(super) fn identity(&self) -> io::Result<FileIdentity> {
+        file_identity(self.handle())
+    }
+
     fn handle(&self) -> &File {
         self.pins.last().unwrap()
     }
@@ -913,9 +920,7 @@ impl PinnedDir {
         child_name(name)?;
         let mut file = open_opts(GENERIC_READ.0 | GENERIC_WRITE.0, SHARE_READ, false).create(true).open(self.path.join(name))?;
         self.plain_child(&file)?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(windows_error)?;
-        if info.nNumberOfLinks != 1 { return Err(refused_path()); }
+        if link_count(&file)? != 1 { return Err(refused_path()); }
         update(&mut file)?;
         if durable { file.sync_all() } else { Ok(()) }
     }
@@ -1032,7 +1037,7 @@ impl PinnedDir {
         remove_open_file(self.open_removable_file(name, false)?)
     }
 
-    pub fn backup_and_remove_file(&self, name: &OsStr, target: &Self, kept: &OsStr, seal: impl FnOnce(&Path, &mut File) -> io::Result<()>) -> io::Result<()> {
+    pub fn backup_and_remove_file(&self, name: &OsStr, target: &Self, kept: &OsStr, seal: impl FnOnce(&Path, &mut File, &File) -> io::Result<()>) -> io::Result<()> {
         child_name(name)?;
         child_name(kept)?;
         let mut original = open_opts(GENERIC_READ.0, SHARE_READ | SHARE_DELETE, false).open(self.path.join(name))?;
@@ -1074,7 +1079,7 @@ impl PinnedDir {
                 return Err(refused_path());
             }
             backup.seek(SeekFrom::Start(0))?;
-            seal(&path, &mut backup)?;
+            seal(&path, &mut backup, &original)?;
             Ok(deletion)
         })();
         match outcome {
@@ -1270,12 +1275,29 @@ pub enum Removal {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FileRevision {
+    created: u64,
+    written: u64,
+    bytes: u64,
+}
+
+impl FileRevision {
+    pub fn of(meta: &fs::Metadata) -> Self {
+        Self { created: meta.creation_time(), written: meta.last_write_time(), bytes: meta.file_size() }
+    }
+
+    fn removable(self, observed: Self, links: u32, attrs: u32) -> bool {
+        links == 1 && self == observed && !attrs_reparse(attrs) && !attrs_cloud(attrs)
+    }
+}
+
 #[derive(Clone, Copy)]
-pub enum RemovalTarget { File, BrokenShortcut, Directory }
+pub enum RemovalTarget { File { observed: FileRevision, shortcut: bool }, Directory { created: u64 } }
 
 pub fn remove_inside(path: &Path, fence: &Fence, min_age_hours: u64, target: RemovalTarget) -> Removal {
-    let dir = matches!(target, RemovalTarget::Directory);
-    let shortcut = matches!(target, RemovalTarget::BrokenShortcut);
+    let dir = matches!(target, RemovalTarget::Directory { .. });
+    let shortcut = matches!(target, RemovalTarget::File { shortcut: true, .. });
     let access = DELETE | READ_ATTRIBUTES | if shortcut { GENERIC_READ.0 } else { 0 };
     let open = |extra| open_opts(access | extra, SHARE_READ, dir).open(path);
     let opened = open(WRITE_ATTRIBUTES)
@@ -1287,9 +1309,14 @@ pub fn remove_inside(path: &Path, fence: &Fence, min_age_hours: u64, target: Rem
     };
     let Ok(meta) = file.metadata() else { return Removal::Failed };
     let attrs = meta.file_attributes();
-    if attrs_reparse(attrs) || meta.is_dir() != dir {
+    if attrs_reparse(attrs) || attrs_cloud(attrs) || meta.is_dir() != dir {
         return Removal::Failed;
     }
+    let unchanged = match target {
+        RemovalTarget::Directory { created } => meta.creation_time() == created,
+        RemovalTarget::File { observed, .. } => link_count(&file).is_ok_and(|links| FileRevision::of(&meta).removable(observed, links, attrs)),
+    };
+    if !unchanged { return Removal::Failed; }
     if min_age_hours > 0 {
         let stamp = if dir { meta.created().ok() } else { newest(&meta) };
         if too_new(stamp, min_age_hours) {

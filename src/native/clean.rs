@@ -166,6 +166,7 @@ struct Details {
     title: String,
     subtitle: String,
     total: String,
+    estimate: bool,
     card: Option<Card>,
     row_fonts: RowFonts,
     motion: Option<ModalMotion>,
@@ -190,7 +191,9 @@ impl Details {
             else { files = files.saturating_add(row.count); }
         }
         self.total = if self.bytes == 0 { String::new() } else { data::format_size(self.bytes) };
-        self.subtitle = if files == 0 && entries > 0 {
+        self.subtitle = if self.estimate && !rows.is_empty() {
+            i18n::get("details.sub.windows")
+        } else if files == 0 && entries > 0 {
             i18n::fmt("details.sub.reg", &[&entries.to_string()])
         } else if rows.is_empty() {
             String::new()
@@ -221,8 +224,7 @@ impl Cleaner {
                 else { owner_button(parent, id)? };
         }
         let admin = sys::is_admin();
-        let mut targets = cleaner::targets();
-        if let Some(ids) = settings::clean_list() { clean_run::apply_saved(&mut targets, ids); }
+        let targets = Self::configured_targets();
         let mut page = Self {
             controls, targets, admin, details: None, category_rows: Vec::new(),
             last_report: None, status: String::new(), status_motion: RefCell::default(),
@@ -328,7 +330,7 @@ impl Cleaner {
         if let Some((next, _)) = next { send(self.control(LIST), LB_SETCURSEL, next, 0); }
     }
 
-    fn rebuild(&mut self) {
+    pub(super) fn rebuild(&mut self) {
         let list = self.control(LIST);
         let selection = self.focused();
         let top = send(list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
@@ -357,17 +359,12 @@ impl Cleaner {
     }
 
     pub fn update_summary(&mut self) {
-        let mut selected = 0usize;
-        let mut bytes = 0u64;
-        let mut measured = true;
-        for target in self.targets.iter().filter(|t| t.selected && (self.admin || !t.needs_admin)) {
-            selected += 1;
-            bytes = bytes.saturating_add(target.bytes);
-            measured &= target.scanned && target.scan_skipped == 0;
-        }
-        let status = if selected == 0 { i18n::get("msg.nothing") }
-            else if measured { i18n::fmt("clean.selected", &[&data::format_size(bytes)]) }
-            else { i18n::fmt("native.clean.summary.unmeasured", &[&selected.to_string()]) };
+        let total = clean_run::SelectionTotals::collect(&self.targets, self.admin);
+        let status = if total.categories == 0 { i18n::get("msg.nothing") }
+            else if let Some(message) = total.deferred { i18n::get(message) }
+            else if total.complete { i18n::fmt("clean.selected", &[&total.amount()]) }
+            else if total.ready > 0 { i18n::fmt("native.clean.summary.measured", &[&total.amount()]) }
+            else { i18n::fmt("native.clean.summary.unmeasured", &[&total.categories.to_string()]) };
         self.set_status(status);
     }
 
@@ -381,7 +378,7 @@ impl Cleaner {
     pub fn category_click(&mut self, row: usize, detail: bool) -> bool {
         let Some(index) = self.category_rows.get(row).and_then(|row| row.target()) else { return false; };
         if selected_index(self.control(LIST)) != Some(row) { send(self.control(LIST), LB_SETCURSEL, row, 0); }
-        if detail { return self.targets[index].scanned; }
+        if detail { return self.targets[index].can_inspect(self.admin); }
         self.toggle();
         false
     }
@@ -416,8 +413,30 @@ impl Cleaner {
         clean_run::Confirmation::prepare(&self.targets, self.admin)
     }
 
+    fn configured_targets() -> Vec<CleanTarget> {
+        let mut targets = cleaner::targets();
+        if let Some(ids) = settings::clean_list() { clean_run::apply_saved(&mut targets, ids); }
+        targets
+    }
+
+    pub fn reset_location(&mut self, selection_changed: bool) {
+        let mut targets = Self::configured_targets();
+        if !selection_changed {
+            for target in &mut targets {
+                if let Some(old) = self.targets.iter().find(|old| old.id == target.id) { target.selected = old.selected; }
+            }
+        }
+        self.details = None;
+        self.last_report = None;
+        self.finish_scan(targets);
+    }
+
     pub fn finish_scan(&mut self, targets: Vec<CleanTarget>) {
         self.targets = targets;
+        self.refresh_scan();
+    }
+
+    pub fn refresh_scan(&mut self) {
         self.rebuild();
         self.update_summary();
         let skipped = self.targets.iter().fold(0u64, |n, t| n.saturating_add(t.scan_skipped));
@@ -435,7 +454,15 @@ impl Cleaner {
         let left = data::format_size(result.left);
         let mut status = if result.failed > 0 {
             i18n::fmt("toast.freed.failed", &[&size, &result.failed.to_string(), &left])
+        } else if result.update_unchanged {
+            i18n::fmt("toast.freed.update", &[&size])
+        } else if result.freed == 0 && result.removed > 0 {
+            i18n::fmt("toast.removed.entries", &[&count_label(true, result.removed)])
         } else { i18n::fmt("toast.freed", &[&size, &left]) };
+        if result.update_unchanged && result.failed > 0 {
+            status.push_str("  ·  ");
+            status.push_str(i18n::get_ref("clean.update.unchanged"));
+        }
         let mut notice = status.clone();
         let skipped = result.before_skipped.saturating_add(result.scan_skipped);
         if skipped > 0 {
@@ -453,24 +480,35 @@ impl Cleaner {
         if self.in_details() { return None; }
         let index = self.focused()?;
         let target = self.targets.get(index)?;
-        if !target.scanned { return None; }
+        if !target.can_inspect(self.admin) { return None; }
         let target = target.clone();
         self.details = Some(Details { source: index, rows: None, bytes: 0, title: i18n::get(&format!("t.{}", target.id)),
-            subtitle: String::new(), total: String::new(), card: None, motion: animate.then(|| ModalMotion::new(now, DETAIL_LIFT)),
+            subtitle: String::new(), total: String::new(), estimate: target.windows_estimate(), card: None, motion: animate.then(|| ModalMotion::new(now, DETAIL_LIFT)),
             row_fonts: RowFonts::new(self.dpi), render: RefCell::default(), pressed: None, failed: false });
         Some((index, target))
     }
 
-    pub fn show_details(&mut self, index: usize, rows: Vec<Detail>) {
+    pub fn show_details(&mut self, index: usize, rows: Vec<Detail>, estimate: Option<Box<CleanTarget>>) {
+        if !self.details.as_ref().is_some_and(|d| d.accepts_result(index)) { return; }
+        if let Some(mut snapshot) = estimate {
+            let Some(target) = self.targets.get_mut(index) else { return; };
+            if !target.on_demand() || snapshot.id != target.id { return; }
+            snapshot.selected = target.selected;
+            let failed = !snapshot.scanned;
+            *target = *snapshot;
+            self.refresh_scan();
+            if failed { self.fail_details(index); return; }
+        }
         let Some(details) = &mut self.details else { return; };
-        if !details.accepts_result(index) { return; }
+        let estimate = details.estimate;
         details.rows = Some(rows);
         details.summarize();
         let list = self.control(DETAIL_LIST);
         send(list, WM_SETREDRAW, 0, 0);
         send(list, LB_RESETCONTENT, 0, 0);
         for entry in self.detail_rows() {
-            let label = format!("{}  ·  {}  ·  {}  ·  {}", ltr(&entry.name), data::format_size(entry.bytes), entry.count, ltr(&entry.place));
+            let count = if estimate { i18n::get("count.estimate") } else { entry.count.to_string() };
+            let label = format!("{}  ·  {}  ·  {}  ·  {}", ltr(&entry.name), data::format_size(entry.bytes), count, ltr(&entry.place));
             if !add_row(list, &label, 60, self.dpi) { break; }
         }
         send(list, LB_SETCURSEL, 0, 0);
@@ -840,10 +878,9 @@ impl Cleaner {
         if locked {
             draw_pill(dc, admin, fonts, theme, theme.warn, i18n::get_ref("badge.admin"));
         }
-        draw_row_icon_button(dc, action, fonts.dpi, theme, Icon::Search, false, target.scanned && !locked,
-            labels.icon_pose(2, target.scanned && !locked));
-        let value = if !target.scanned { "—".into() } else if target.reg.is_empty() { data::format_size(target.bytes) } else { String::new() };
-        let count = if target.scanned { count_label(!target.reg.is_empty(), target.count) } else { String::new() };
+        let inspect = target.can_inspect(self.admin);
+        draw_row_icon_button(dc, action, fonts.dpi, theme, Icon::Search, false, inspect, labels.icon_pose(2, inspect));
+        let (value, count) = category_numbers(target);
         draw_numbers(dc, area, amount.left, size(amount).0, &fonts.amount, &fonts.row_body, fonts.dpi, theme, &value, &count);
     }
 
@@ -883,8 +920,9 @@ impl Cleaner {
             draw_text(dc, &details.row_fonts.percent, percentage, color(theme.muted), &percent, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
         }
         let amount = if registry { String::new() } else { data::format_size(row.bytes) };
+        let count = if details.estimate { i18n::get("count.estimate") } else { count_label(registry, row.count) };
         draw_numbers(dc, area, bounds.amount.left, size(bounds.amount).0, &details.row_fonts.amount, &details.row_fonts.place, fonts.dpi, theme,
-            &amount, &count_label(registry, row.count));
+            &amount, &count);
     }
 }
 
@@ -924,6 +962,21 @@ fn inset_list(area: RECT, height: i32, dpi: u32) -> RECT {
     rect(area.left + edge, area.top + edge, w - borders, height.min(h - borders))
 }
 
+fn category_numbers(target: &CleanTarget) -> (String, String) {
+    if !target.scanned {
+        let status = if target.scan_skipped > 0 { i18n::get("count.unavailable") }
+            else if target.on_demand() { i18n::get("count.on_demand") }
+            else if target.delivery_pending { i18n::get("count.checking") }
+            else { String::new() };
+        return ("—".into(), status);
+    }
+    if target.windows_estimate() { return (data::format_size(target.bytes), i18n::get("count.estimate")); }
+    let entries = !target.reg.is_empty();
+    let registry_only = entries && target.sources.is_empty();
+    let amount = if registry_only { String::new() } else { data::format_size(target.bytes) };
+    (amount, count_label(entries, target.count))
+}
+
 fn category_caption(target: &CleanTarget, admin: bool) -> String {
     let state = if target.needs_admin && !admin { "native.clean.admin" }
         else if target.selected { "native.clean.included" } else { "native.clean.excluded" };
@@ -931,11 +984,13 @@ fn category_caption(target: &CleanTarget, admin: bool) -> String {
     let risk = i18n::get(&format!("risk.{}", cleaner::risk_of(&target.id)));
     let mut caption = format!("{name}  ·  {}  ·  {risk}", i18n::get_ref(state));
     if target.scanned {
-        let count = count_label(!target.reg.is_empty(), target.count);
-        if target.reg.is_empty() {
-            caption.push_str(&format!("  ·  {}", data::format_size(target.bytes)));
+        let (amount, count) = category_numbers(target);
+        if !amount.is_empty() {
+            caption.push_str(&format!("  ·  {amount}"));
         }
         caption.push_str(&format!("  ·  {count}"));
+    } else if target.scan_skipped > 0 || target.on_demand() || target.delivery_pending {
+        caption.push_str(&format!("  ·  {}", category_numbers(target).1));
     }
     caption
 }

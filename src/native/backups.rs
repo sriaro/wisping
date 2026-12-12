@@ -51,6 +51,7 @@ pub(super) struct BackupPage {
     history: Vec<history::Entry>,
     freed: u64,
     location: PathBuf,
+    saved_clean: Option<Vec<String>>,
     default_location: PathBuf,
     custom: bool,
     logged: bool,
@@ -65,6 +66,7 @@ impl BackupPage {
         let custom = data::is_custom();
         Self {
             saved: backups::list(), history, freed, location, custom,
+            saved_clean: crate::engine::settings::clean_list(),
             default_location: custom.then(data::default_root).unwrap_or_default(),
             logged: fsx::plain_file(&data::log_path()) == Some(true), loaded: true,
             flags: std::array::from_fn(|index| (SETTINGS[index].get)()), ..Self::default()
@@ -83,10 +85,19 @@ impl BackupPage {
         if let Some(flag) = self.flags.get_mut(index) { *flag = value; }
     }
 
+    pub fn location_changed(&self, next: &Self) -> bool {
+        self.loaded && self.location != next.location
+    }
+
+    pub fn selection_changed(&self, next: &Self) -> bool {
+        self.saved_clean != next.saved_clean
+    }
+
     pub fn same_data(&self, other: &Self) -> bool {
         self.loaded == other.loaded
             && self.freed == other.freed
             && self.location == other.location
+            && self.saved_clean == other.saved_clean
             && self.default_location == other.default_location
             && self.custom == other.custom
             && self.logged == other.logged

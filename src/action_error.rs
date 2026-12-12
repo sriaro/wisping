@@ -16,6 +16,8 @@ pub fn error_text(err: &std::io::Error) -> String {
         "refused" => "msg.refused",
         "skipped" => "msg.skipped",
         "regchanged" => "reg.issue.changed",
+        "itemchanged" => "msg.item.changed",
+        "taskunverified" => "msg.task.unverified",
         "changed" => "msg.changed",
         "locationbusy" => "msg.locationbusy",
         "reglink" => "msg.reglink",

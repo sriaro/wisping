@@ -72,6 +72,9 @@ impl OverviewStatus {
 pub struct Summary {
     bytes: Option<u64>,
     selected: usize,
+    entries: u64,
+    partial: Option<&'static str>,
+    actionable: bool,
     registry: Option<usize>,
     startup: Option<(usize, usize)>,
     top: Vec<(String, u64)>,
@@ -79,28 +82,26 @@ pub struct Summary {
 
 impl Summary {
     pub fn new(targets: &[cleaner::CleanTarget], admin: bool, registry: Option<usize>, startup: Option<&[StartupEntry]>) -> Self {
-        let bytes = targets.iter().any(|target| target.scanned).then(|| {
-            targets.iter().filter(|target| target.selected && (admin || !target.needs_admin))
-                .fold(0u64, |sum, target| sum.saturating_add(target.bytes))
-        });
-        let selected = targets.iter()
-            .filter(|target| target.scanned && target.selected && target.bytes > 0 && (admin || !target.needs_admin))
-            .count();
+        let total = crate::clean_run::SelectionTotals::collect(targets, admin);
+        let bytes = targets.iter().any(|target| target.scanned).then_some(total.bytes);
         let startup = startup.map(|entries| entries.iter()
             .filter(|entry| entry.kind.group() == 0 && entry.kind != StartupKind::Advanced)
             .fold((0, 0), |(on, total), entry| (on + usize::from(entry.enabled), total + 1)));
-        let mut targets: Vec<_> = targets.iter().filter(|target| target.scanned && target.bytes > 0 && target.reg.is_empty()).collect();
+        let mut targets: Vec<_> = targets.iter().filter(|target| target.scanned && target.bytes > 0).collect();
         targets.sort_by_key(|target| std::cmp::Reverse(target.bytes));
         let top = targets.into_iter().take(4).map(|target| (target.id.clone(), target.bytes)).collect();
-        Self { bytes, selected, registry, startup, top }
+        let partial = total.deferred.or((!total.complete).then_some("native.clean.summary.partial"));
+        let actionable = total.ready > 0 || total.deferred.is_some();
+        Self { bytes, selected: total.ready, entries: total.count, partial, actionable, registry, startup, top }
     }
 
     pub fn can_clean(&self) -> bool {
-        self.registry.is_some() && self.bytes.is_some_and(|bytes| bytes > 0)
+        self.registry.is_some() && self.bytes.is_some() && self.actionable
     }
 
     fn value(&self, index: usize) -> String {
         match index {
+            0 if self.bytes == Some(0) && self.entries > 0 => Some(crate::clean_run::count_label(true, self.entries)),
             0 => self.bytes.map(format_size),
             1 => self.registry.map(|count| count.to_string()),
             _ => self.startup.map(|(on, _)| on.to_string()),
@@ -111,9 +112,12 @@ impl Summary {
         if scanning {
             return (i18n::get("hero.busy.title"), i18n::get("hero.busy.text"));
         }
-        if let (Some(bytes), Some(registry)) = (self.bytes, self.registry) {
+        if let (Some(_), Some(registry)) = (self.bytes, self.registry) {
+            if let Some(message) = self.partial {
+                return (i18n::get("hero.partial.title"), i18n::get(message));
+            }
             let (on, total) = self.startup.unwrap_or_default();
-            if bytes > 0 {
+            if self.selected > 0 {
                 let body = if self.selected == 1 {
                     i18n::fmt("hero.done.text.one", &[&registry.to_string(), &on.to_string(), &total.to_string()])
                 } else {
@@ -523,9 +527,8 @@ impl Overview {
             super::skin::shadow(dc, area, radius, dpi, theme);
         }
         let stroke = 6.5 * dpi as f32 / 96.0;
-        let bytes = self.summary.bytes.unwrap_or_default();
         let registry = self.summary.registry.unwrap_or_default();
-        let halo_ink = if bytes > 0 { theme.accent } else if registry > 0 { theme.warn } else { theme.ok };
+        let halo_ink = if self.summary.selected > 0 || self.summary.partial.is_some() { theme.accent } else if registry > 0 { theme.warn } else { theme.ok };
         if let Some(canvas) = Canvas::new(dc) {
             if bounds.lower_visible() { canvas.glass(bounds.drive, 15, dpi, theme, theme.card, false); }
             canvas.glass(hero, 18, dpi, theme, theme.strong, false);
@@ -542,7 +545,7 @@ impl Overview {
             }
         }
         let glyph = at(0, 26.0);
-        if done && bytes == 0 && registry == 0 {
+        if done && self.summary.partial.is_none() && self.summary.selected == 0 && registry == 0 {
             icon(dc, Icon::Check, ring.left + (size(ring).0 - glyph) / 2, at(ring.top, 28.0), glyph, theme.ok);
         } else if !done && !scanning {
             icon(dc, Icon::Sparkles, ring.left + (size(ring).0 - glyph) / 2, at(ring.top, 26.0), glyph, theme.accent);
@@ -585,7 +588,9 @@ impl Overview {
         let registry = self.summary.registry.unwrap_or_default();
         let small = i18n::get_ref(if scanning { "ring.busy" }
             else if !done { "ring.idle" }
+            else if self.summary.partial.is_some() { "ring.partial" }
             else if bytes > 0 { "ring.done" }
+            else if self.summary.entries > 0 { "ring.entries" }
             else if registry > 0 { "ring.issues" }
             else { "ring.clean" });
         let pad = at(0, 12.0);
@@ -594,7 +599,9 @@ impl Overview {
         let (mut value, mut unit) = (String::new(), None);
         if done && bytes > 0 {
             value = format_size(bytes);
-        } else if done && registry > 0 {
+        } else if done && self.summary.entries > 0 {
+            value = crate::clean_run::count_label(true, self.summary.entries);
+        } else if done && self.summary.partial.is_none() && registry > 0 {
             value = registry.to_string();
         }
         let max_w = size(ring).0 - at(0, 26.0);
@@ -618,7 +625,7 @@ impl Overview {
         }
         let (unit_area, suffix) = unit.unwrap_or((rect(area.left, area.top + px(5), size(area).0, size(area).1 - px(5)), String::new()));
         textmotion::text(ctx, textmotion::RING_UNIT, &fonts.caption, unit_area, theme.muted, &suffix, textmotion::line());
-        let caption_top = if scanning { 44.0 } else if done && (bytes > 0 || registry > 0) { 57.0 } else { 58.0 };
+        let caption_top = if scanning { 44.0 } else if done && (self.summary.selected > 0 || registry > 0) { 57.0 } else { 58.0 };
         textmotion::text(ctx, textmotion::RING_CAPTION, &fonts.ring_sub, center(caption_top, 16.0), theme.muted, small, textmotion::centered());
     }
 
@@ -663,7 +670,7 @@ impl Overview {
         if (full <= 0.004 || sweep <= 0.004) && arc <= 0.004 { return; }
         let Some(canvas) = Canvas::new(dc) else { return; };
         let stroke = 6.5 * dpi as f32 / 96.0;
-        let ring_colors = if self.done(scanning) && self.summary.bytes == Some(0) {
+        let ring_colors = if self.done(scanning) && self.summary.partial.is_none() && self.summary.selected == 0 {
             if self.summary.registry == Some(0) {
                 (theme.ok, if theme.contrast { theme.ok } else { theme.mix(0xff34c759, 0xff63e6be) })
             } else {

@@ -13,14 +13,17 @@ use winreg::RegKey;
 use winreg::enums::*;
 
 use super::data;
+use super::delivery;
 use super::fsx::{self, Fence, Mask, Removal, RemovalTarget};
 use super::lock::LockExt;
 use super::pool::Scope;
 use super::registry;
+use super::volume::Handler;
 use super::sys;
 
 static KEEP_RECENT: AtomicBool = AtomicBool::new(true);
 static WALKERS: AtomicUsize = AtomicUsize::new(0);
+const SCAN_WORKERS: usize = 3;
 
 pub fn set_keep_recent(value: bool) {
     KEEP_RECENT.store(value, Ordering::SeqCst);
@@ -67,20 +70,50 @@ pub struct CleanTarget {
     pub needs_admin: bool,
     pub selected: bool,
     pub recycle: bool,
+    delivery: Option<delivery::Cache>,
+    pub delivery_pending: bool,
+    volume: Option<Handler>,
     pub shortcuts: bool,
     pub sources: Vec<Source>,
     pub reg: Vec<String>,
     pub removed: u64,
     pub bytes: u64,
     pub count: u64,
+    pub registry_count: u64,
     pub freed: u64,
     pub failed: u64,
+    pub update_unchanged: bool,
     pub fail_samples: Vec<String>,
     pub scanned: bool,
     pub scan_skipped: u64,
 }
 
 impl CleanTarget {
+    pub fn windows_estimate(&self) -> bool {
+        self.volume.is_some()
+    }
+
+    pub fn on_demand(&self) -> bool {
+        self.volume == Some(Handler::Updates)
+    }
+
+    pub fn can_inspect(&self, admin: bool) -> bool {
+        (self.scanned || self.on_demand()) && (admin || !self.needs_admin)
+    }
+
+    pub fn is_delivery(&self) -> bool {
+        self.delivery.is_some()
+    }
+
+    fn reset_measurement(&mut self, scanned: bool) {
+        self.bytes = 0;
+        self.count = 0;
+        self.registry_count = 0;
+        self.scanned = scanned;
+        self.scan_skipped = 0;
+        self.update_unchanged = false;
+    }
+
     fn add(&mut self, d: impl AsRef<str>, m: &str, r: bool, h: u64) {
         self.sources.push(Source::new(d, m, r, h));
     }
@@ -109,6 +142,8 @@ fn make<'a>(list: &'a mut Vec<CleanTarget>, id: &str, admin: bool, default_on: b
 }
 
 macro_rules! src {
+    ($t:expr, delivery()) => { $t.delivery = Some(delivery::Cache::default()); };
+    ($t:expr, volume($handler:ident)) => { $t.volume = Some(Handler::$handler); };
     ($t:expr, add($d:expr, $m:expr, $r:expr, $h:expr)) => { $t.add($d, $m, $r, $h); };
     ($t:expr, admin($d:expr, $m:expr, $r:expr, $h:expr)) => { $t.add_admin($d, $m, $r, $h); };
     ($t:expr, sub($b:expr, [$($s:expr),*], $h:expr)) => { $t.subtrees($b, &[$($s),*], $h); };
@@ -203,16 +238,16 @@ fn reg_entry(entry: &str, write: bool) -> (u64, u64) {
 
 fn reg_tally(key: &RegKey, depth: u32, write: bool) -> (u64, u64) {
     let (mut count, mut skipped) = (0, 0);
-    let names: Vec<String> = key.enum_values().filter_map(|v| match v {
+    let names = key.enum_values().filter_map(|v| match v {
         Ok((name, _)) => Some(name),
         Err(_) => { skipped += 1; None }
-    }).collect();
+    });
     if write {
-        for name in names {
+        for name in names.collect::<Vec<_>>() {
             if key.delete_value(&name).is_ok() { count += 1; } else { skipped += 1; }
         }
     } else {
-        count += names.len() as u64;
+        count = names.count() as u64;
     }
     if depth < 4 {
         let access = if write { KEY_READ | KEY_WRITE } else { KEY_READ };
@@ -270,7 +305,7 @@ pub fn group_of(id: &str) -> &'static str {
 
 fn group_rank(id: &str) -> usize {
     match id {
-        "chrome" | "edge" | "brave" | "otherbrowsers" | "firefox" | "history" | "cookies" | "sessions" | "metrics" | "iecache" | "iedata" => 1,
+        "chrome" | "edge" | "brave" | "otherbrowsers" | "firefox" | "history" | "cookies" | "sessions" | "metrics" | "iedata" => 1,
         "steam" | "launchers" | "onedrive" | "nvidia" | "winrar" | "devcache" | "appcache" | "office" | "adobe" => 2,
         "aiapps" | "aicli" | "aigpu" | "aimodelcache" | "aihistory" | "aimodels" => 3,
         _ => 0,
@@ -280,7 +315,7 @@ fn group_rank(id: &str) -> usize {
 pub fn risk_of(id: &str) -> u8 {
     match id {
         "recycle" | "aihistory" | "aimodels" => 2,
-        "recent" | "shortcuts" | "shader" | "wu" | "logs" | "history" | "cookies" | "sessions" | "iedata" | "explorer" | "wintools" | "rdp" | "winrar" | "steam" | "prefetch" | "aicli" | "aimodelcache" | "devcache" | "office" | "adobe" => 1,
+        "recent" | "shortcuts" | "directx" | "drivershader" | "updatecleanup" | "defenderfiles" | "wu" | "logs" | "history" | "cookies" | "sessions" | "iedata" | "explorer" | "wintools" | "rdp" | "winrar" | "steam" | "prefetch" | "aicli" | "aimodelcache" | "devcache" | "office" | "adobe" => 1,
         _ => 0,
     }
 }
@@ -307,24 +342,60 @@ fn shell_folder(machine: bool, value: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-pub fn run_parallel(targets: &mut [CleanTarget], only: Option<&[usize]>, work: fn(&mut CleanTarget)) {
-    let cells: Vec<_> = targets.iter_mut().enumerate().filter(|(i, _)| only.is_none_or(|ids| ids.contains(i))).map(|(_, target)| Mutex::new(target)).collect();
-    if cells.is_empty() {
-        return;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ScanScope {
+    Overview,
+    Cleaner,
+    Recent,
+}
+
+pub fn analyze(targets: &mut [CleanTarget], scope: ScanScope) {
+    let mut pending = Vec::with_capacity(targets.len());
+    for target in targets {
+        if scope == ScanScope::Recent && !target.sources.iter().any(|s| s.min_age_hours > 0) { continue; }
+        if target.on_demand() || target.is_delivery() {
+            target.reset_measurement(false);
+            if let Some(cache) = &mut target.delivery {
+                *cache = delivery::Cache::default();
+                target.delivery_pending = true;
+            }
+        } else {
+            pending.push(target);
+        }
     }
-    let next = AtomicUsize::new(0);
-    let workers = cells.len().min(worker_count());
+    pending.sort_by_key(|t| std::cmp::Reverse(t.sources.len()));
+    run_workers(pending, worker_count().min(SCAN_WORKERS), scan);
+}
+
+pub fn receive_delivery(targets: &mut [CleanTarget], result: Option<CleanTarget>) {
+    let Some(target) = targets.iter_mut().find(|t| t.is_delivery()) else { return; };
+    if let Some(mut snapshot) = result.filter(|t| t.is_delivery()) {
+        snapshot.selected = target.selected;
+        *target = snapshot;
+    } else {
+        target.reset_measurement(false);
+        target.scan_skipped = 1;
+        target.delivery = Some(delivery::Cache::default());
+        target.delivery_pending = false;
+    }
+}
+
+pub fn run_parallel(targets: &mut [CleanTarget], only: Option<&[usize]>, work: fn(&mut CleanTarget)) {
+    let pending = targets.iter_mut().enumerate().filter_map(|(i, t)| only.is_none_or(|ids| ids.contains(&i)).then_some(t)).collect();
+    run_workers(pending, worker_count(), work);
+}
+
+fn run_workers(pending: Vec<&mut CleanTarget>, limit: usize, work: fn(&mut CleanTarget)) {
+    let workers = pending.len().min(limit);
+    if workers == 0 { return; }
+    let pending = Mutex::new(pending.into_iter());
     super::pool::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
                 super::cpu::urgent();
                 loop {
-                    let k = next.fetch_add(1, Ordering::SeqCst);
-                    if k >= cells.len() {
-                        break;
-                    }
-                    let mut guard = cells[k].locked();
-                    work(&mut guard);
+                    let Some(target) = pending.locked().next() else { break };
+                    work(target);
                 }
             });
         }
@@ -352,15 +423,16 @@ pub fn targets() -> Vec<CleanTarget> {
     define_targets!(&mut targets;
         ("usertemp", false, true) => [add("%TEMP%", "*", true, 24)];
         ("wintemp", true, true) => [add("@W\\Temp", "*", true, 24)];
-        ("thumb", false, true) => [add("@L\\Microsoft\\Windows\\Explorer", "thumbcache_*.db", false, 0), add("@L\\Microsoft\\Windows\\Explorer", "iconcache_*.db", false, 0)];
+        ("thumb", false, true) => [volume(Thumbnails)];
         ("recent", false, false) => [add("@A\\Microsoft\\Windows\\Recent", "*.lnk", false, 0), add("@A\\Microsoft\\Windows\\Recent\\AutomaticDestinations", "*", false, 0), add("@A\\Microsoft\\Windows\\Recent\\CustomDestinations", "*", false, 0)];
         ("crash", false, true) => [add("@L\\CrashDumps", "*", true, 0), add("@L\\Microsoft\\Windows\\WER\\ReportArchive", "*", true, 0), add("@L\\Microsoft\\Windows\\WER\\ReportQueue", "*", true, 0), admin("@P\\Microsoft\\Windows\\WER\\ReportArchive", "*", true, 0), admin("@P\\Microsoft\\Windows\\WER\\ReportQueue", "*", true, 0), admin("@W\\Minidump", "*", true, 0), admin("@W", "MEMORY.DMP", false, 0)];
+        ("updatecleanup", true, false) => [volume(Updates)];
         ("wu", true, false) => [add("@W\\SoftwareDistribution\\Download", "*", true, 24)];
-        ("do", true, true) => [add("@W\\ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization\\Cache", "*", true, 0)];
+        ("do", true, true) => [delivery()];
         ("logs", true, false) => [add("@W\\Logs\\CBS", "*.log", false, 24), add("@W\\Logs\\DISM", "*.log", false, 24), add("@W\\Logs\\WindowsUpdate", "*.etl", false, 24), add("@P\\USOShared\\Logs", "*.etl", false, 24)];
         ("iecache", false, true) => [add("@L\\Microsoft\\Windows\\INetCache", "*", true, 24)];
         ("storeapps", false, false) => [add("@L\\Packages\\*\\AC\\INetCache", "*", true, 0), add("@L\\Packages\\*\\AC\\Temp", "*", true, 24), add("@L\\Packages\\*\\TempState", "*", true, 24)];
-        ("defender", true, false) => [add("@P\\Microsoft\\Windows Defender\\Support", "MP*.log", false, 0), add("@P\\Microsoft\\Windows Defender\\Support", "MpWpp*.bin", false, 0)];
+        ("defenderfiles", true, false) => [volume(Defender)];
         ("onedrive", false, false) => [add("@L\\Microsoft\\OneDrive\\logs", "*", true, 0), add("@L\\Microsoft\\OneDrive\\setup\\logs", "*", true, 0)];
         ("nvidia", true, false) => [add("@P\\NVIDIA Corporation\\Downloader", "*", true, 0)];
         ("prefetch", true, false) => [add("@W\\Prefetch", "*.pf", false, 0)];
@@ -376,7 +448,10 @@ pub fn targets() -> Vec<CleanTarget> {
         if m { t.add_admin(path, "*.lnk", r, 0); } else { t.add(path, "*.lnk", r, 0); }
     }
 
-    define_targets!(&mut targets; ("shader", false, false) => [sub("@L", ["D3DSCache", "NVIDIA\\DXCache", "NVIDIA\\GLCache", "AMD\\DxCache"], 0)];);
+    define_targets!(&mut targets;
+        ("directx", false, false) => [sub("@L", ["D3DSCache"], 0)];
+        ("drivershader", false, false) => [sub("@L", ["NVIDIA\\DXCache", "NVIDIA\\GLCache", "AMD\\DxCache"], 0)];
+    );
     for (id, root) in ["chrome", "edge", "brave"].into_iter().zip(CHROMIUM_ROOTS) { add_chromium(make(&mut targets, id, false, true), root); }
     let ob = make(&mut targets, "otherbrowsers", false, true);
     add_chromium(ob, CHROMIUM_ROOTS[3]);
@@ -466,10 +541,13 @@ struct Rule {
 struct Plan {
     root: PathBuf,
     rules: Vec<Rule>,
-    recursive_age: Option<u64>,
     only_broken: bool,
     fence: Option<Fence>,
     _pin: Option<fsx::PinnedDir>,
+}
+
+fn prune_age(rules: &[Rule]) -> Option<u64> {
+    rules.iter().filter(|rule| rule.recurse && rule.any).map(|rule| rule.age).min()
 }
 
 impl Plan {
@@ -529,7 +607,8 @@ fn plans(t: &CleanTarget, fenced: bool, stop: &AtomicBool) -> (Vec<Plan>, Vec<Pa
                 continue;
             }
             let pin = if fenced { base.as_ref().and_then(|b| b.under(&root).ok()).or_else(|| fsx::PinnedDir::open(&root).ok()) } else { None };
-            if has_reparse_ancestor(&root) || data::is_own(&root) {
+            let plain = if fenced { !has_reparse_ancestor(&root) } else { fsx::plain_dir(&root) == Some(true) };
+            if !plain || data::is_own(&root) {
                 continue;
             }
             let wide_ok = !masks.iter().any(broad) || is_safe(&root, "*");
@@ -551,14 +630,10 @@ fn plans(t: &CleanTarget, fenced: bool, stop: &AtomicBool) -> (Vec<Plan>, Vec<Pa
             let any = masks.iter().any(Mask::is_any);
             let index = *by_root.entry(root.clone()).or_insert_with(|| {
                 let index = out.len();
-                out.push(Plan { root, rules: Vec::new(), recursive_age: None, only_broken: t.shortcuts, fence, _pin: pin });
+                out.push(Plan { root, rules: Vec::new(), only_broken: t.shortcuts, fence, _pin: pin });
                 index
             });
-            let plan = &mut out[index];
-            if recurse {
-                plan.recursive_age = Some(plan.recursive_age.map_or(age, |current| current.min(age)));
-            }
-            plan.rules.push(Rule { masks, any, recurse, age });
+            out[index].rules.push(Rule { masks, any, recurse, age });
         }
     }
     (out, refused, skipped)
@@ -581,10 +656,32 @@ struct Sweep {
 pub fn scan(t: &mut CleanTarget) { fsx::with_path_cache(|| measure(t)); }
 
 fn measure(t: &mut CleanTarget) {
-    t.bytes = 0;
-    t.count = 0;
-    t.scanned = true;
-    t.scan_skipped = 0;
+    t.reset_measurement(true);
+    if let Some(handler) = t.volume {
+        match handler.scan() {
+            Ok(bytes) => t.bytes = bytes,
+            Err(_) => {
+                t.scanned = false;
+                t.scan_skipped = u64::from(handler != Handler::Updates || sys::is_admin());
+            }
+        }
+        return;
+    }
+    if let Some(cache) = &mut t.delivery {
+        t.delivery_pending = false;
+        match delivery::Cache::scan() {
+            Ok(snapshot) => {
+                (t.bytes, t.count) = snapshot.totals();
+                *cache = snapshot;
+            }
+            Err(_) => {
+                *cache = delivery::Cache::default();
+                t.scanned = false;
+                t.scan_skipped = 1;
+            }
+        }
+        return;
+    }
     if t.recycle {
         if let Some((bytes, items)) = recycle_info() {
             t.bytes = bytes;
@@ -596,10 +693,11 @@ fn measure(t: &mut CleanTarget) {
     }
     for entry in t.reg.iter().filter(|entry| reg_path_ok(entry)) {
         let (count, skipped) = reg_entry(entry, false);
-        t.count += count;
-        t.scan_skipped += skipped;
+        t.count = t.count.saturating_add(count);
+        t.scan_skipped = t.scan_skipped.saturating_add(skipped);
     }
     let stop = AtomicBool::new(false);
+    t.registry_count = t.count;
     let (plans, _, skipped) = plans(t, false, &stop);
     let walk = walk(&plans, false, &stop, |item, acc: &mut Tally| {
         acc.bytes = acc.bytes.saturating_add(item.metadata.len());
@@ -686,6 +784,20 @@ fn details(t: &CleanTarget, stop: &AtomicBool) -> Vec<Detail> {
     if stop.load(Ordering::Relaxed) {
         return Vec::new();
     }
+    if let Some(handler) = t.volume {
+        if !t.scanned || t.bytes == 0 { return Vec::new(); }
+        return vec![Detail {
+            name: handler.description().to_owned(), place: "Windows Disk Cleanup".to_owned(),
+            bytes: t.bytes, count: 0, path: String::new(),
+        }];
+    }
+    if t.is_delivery() {
+        if !t.scanned || t.count == 0 { return Vec::new(); }
+        return vec![Detail {
+            name: "Cached update files".to_string(), place: "Windows Delivery Optimization".to_string(),
+            bytes: t.bytes, count: t.count, path: String::new(),
+        }];
+    }
     if t.recycle {
         return vec![Detail { name: "Recycle Bin".to_string(), place: String::new(), bytes: t.bytes, count: t.count, path: "shell:RecycleBinFolder".to_string() }];
     }
@@ -763,6 +875,35 @@ pub fn clean(t: &mut CleanTarget) {
     t.failed = 0;
     t.removed = 0;
     t.fail_samples.clear();
+    t.update_unchanged = false;
+    if let Some(handler) = t.volume {
+        let receipt = if t.scanned && t.scan_skipped == 0 { handler.clean(t.bytes).ok() } else { None };
+        scan(t);
+        let receipt = receipt.filter(|_| t.scanned);
+        match receipt.as_ref().and_then(|r| r.verified(t.bytes)) {
+            Some(bytes) => t.freed = bytes,
+            None if t.on_demand() && receipt.is_some_and(|r| r.unchanged(t.bytes)) => t.update_unchanged = true,
+            None => t.failed = 1,
+        }
+        data::log(&format!("cleaned {} freed {} failed {}", t.id, t.freed, t.failed));
+        return;
+    }
+    if let Some(cache) = &t.delivery {
+        if !t.scanned || t.scan_skipped != 0 {
+            t.failed = 1;
+        } else {
+            match cache.clean() {
+                Ok(result) => {
+                    t.freed = result.freed;
+                    t.removed = result.removed;
+                    t.failed = result.failed;
+                }
+                Err(_) => t.failed = 1,
+            }
+        }
+        data::log(&format!("cleaned {} freed {} failed {}", t.id, t.freed, t.failed));
+        return;
+    }
     if t.recycle {
         let stats = recycle_info();
         let (bytes, items) = stats.unwrap_or((t.bytes, t.count));
@@ -791,10 +932,11 @@ pub fn clean(t: &mut CleanTarget) {
     let (plans, refused, skipped) = plans(t, true, &stop);
     t.failed += refused.len() as u64 + skipped;
     t.fail_samples.extend(refused.iter().take(8).map(|r| r.display().to_string()));
-    let target = if t.shortcuts { RemovalTarget::BrokenShortcut } else { RemovalTarget::File };
+    let shortcut = t.shortcuts;
     let walk = walk(&plans, true, &stop, |item, acc: &mut Sweep| {
         let Some(fence) = &plans[item.plan].fence else { return };
         let path = item.entry.path();
+        let target = RemovalTarget::File { observed: fsx::FileRevision::of(item.metadata), shortcut };
         match fsx::remove_inside(&path, fence, item.age, target) {
             Removal::Removed(n) => {
                 acc.freed = acc.freed.saturating_add(n);
@@ -821,12 +963,18 @@ pub fn clean(t: &mut CleanTarget) {
     data::log(&format!("cleaned {} freed {} failed {}", t.id, t.freed, t.failed));
 }
 
-fn prune(plans: &[Plan], mut dirs: Vec<(usize, PathBuf)>) {
-    dirs.sort_unstable_by_key(|d| std::cmp::Reverse(d.1.as_os_str().len()));
-    for (i, d) in dirs {
-        let p = &plans[i];
-        if let (Some(fence), Some(age)) = (&p.fence, p.recursive_age) {
-            let _ = fsx::remove_inside(&d, fence, age, RemovalTarget::Directory);
+struct EmptyCandidate {
+    plan: usize,
+    path: PathBuf,
+    created: u64,
+    age: u64,
+}
+
+fn prune(plans: &[Plan], mut dirs: Vec<EmptyCandidate>) {
+    dirs.sort_unstable_by_key(|d| std::cmp::Reverse(d.path.as_os_str().len()));
+    for d in dirs {
+        if let Some(fence) = &plans[d.plan].fence {
+            let _ = fsx::remove_inside(&d.path, fence, d.age, RemovalTarget::Directory { created: d.created });
         }
     }
 }
@@ -843,7 +991,7 @@ fn env_vars(name: &str) -> impl Iterator<Item = String> {
 }
 
 fn push_keys(out: &mut Vec<String>, p: &Path, min_parts: usize) {
-    if !p.is_absolute() || !fsx::local_drive_path(&p.to_string_lossy()) || fsx::plain_exists(p) != Some(true) {
+    if fsx::plain_exists(p) != Some(true) {
         return;
     }
     for k in [fsx::norm_key(p), fsx::canonical_key(p)].into_iter().flatten() {
@@ -864,7 +1012,7 @@ fn guarded_roots() -> &'static [String] {
     })
 }
 
-fn personal_dirs() -> &'static [String] {
+fn protected_trees() -> &'static [String] {
     static DIRS: OnceLock<Vec<String>> = OnceLock::new();
     DIRS.get_or_init(|| {
         let mut paths: Vec<PathBuf> = Vec::new();
@@ -883,6 +1031,7 @@ fn personal_dirs() -> &'static [String] {
         }
         let mut out = Vec::new();
         for p in &paths { push_keys(&mut out, p, 2); }
+        out.extend(super::winenv::program_dirs().iter().filter_map(|p| fsx::norm_key(p)));
         out.sort();
         out.dedup();
         out
@@ -890,8 +1039,8 @@ fn personal_dirs() -> &'static [String] {
 }
 
 fn deep_enough(key: &str) -> bool {
-    let parts: Vec<&str> = key.split('\\').filter(|s| !s.is_empty()).collect();
-    parts.len() >= 3 || (parts.len() == 2 && (parts[1].eq_ignore_ascii_case("temp") || parts[1].eq_ignore_ascii_case("tmp")))
+    let mut parts = key.split('\\').filter(|s| !s.is_empty());
+    parts.nth(1).is_some_and(|name| parts.next().is_some() || name.eq_ignore_ascii_case("temp") || name.eq_ignore_ascii_case("tmp"))
 }
 
 pub fn is_safe(dir: &Path, mask: &str) -> bool {
@@ -906,8 +1055,7 @@ pub fn is_safe(dir: &Path, mask: &str) -> bool {
         !k.starts_with("\\\\")
             && deep_enough(k)
             && !guarded_roots().contains(k)
-            && !personal_dirs().iter().any(|p| p == k || fsx::key_within(k, p))
-            && !super::winenv::program_dirs().iter().any(|p| fsx::norm_key(p).is_some_and(|pk| k.as_str() == pk.as_str() || fsx::key_within(k.as_str(), pk.as_str())))
+            && !protected_trees().iter().any(|p| p == k || fsx::key_within(k, p))
     })
 }
 
@@ -936,7 +1084,7 @@ struct Walk<'a, A, F> {
     queue: Mutex<Queue>,
     ready: Condvar,
     results: Mutex<Vec<A>>,
-    dirs: Option<Mutex<Vec<(usize, PathBuf)>>>,
+    dirs: Option<Mutex<Vec<EmptyCandidate>>>,
     skipped: AtomicU64,
 }
 
@@ -948,14 +1096,14 @@ impl Drop for Slot {
     }
 }
 
-fn reserve_walker() -> Option<Slot> {
-    let cap = super::cpu::io_threads() * 2;
+fn reserve_walker(cleaning: bool) -> Option<Slot> {
+    let cap = if cleaning { super::cpu::io_threads() * 2 } else { super::cpu::io_threads().min(SCAN_WORKERS) };
     WALKERS.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < cap).then_some(n + 1)).ok().map(|_| Slot)
 }
 
 struct WalkResult<A> {
     tallies: Vec<A>,
-    dirs: Vec<(usize, PathBuf)>,
+    dirs: Vec<EmptyCandidate>,
     skipped: u64,
 }
 
@@ -992,7 +1140,7 @@ where
     F: Fn(Match<'_>, &mut A) + Sync,
 {
     let mut acc = A::default();
-    let mut sub: Vec<PathBuf> = Vec::new();
+    let mut sub = Vec::new();
     loop {
         let (plan, dir) = {
             let mut q = w.queue.locked();
@@ -1027,15 +1175,18 @@ where
                 w.ready.notify_all();
                 None
             } else {
-                if let Some(d) = &w.dirs {
-                    d.locked().extend(sub.iter().map(|x| (plan, x.clone())));
-                }
                 let added = !sub.is_empty();
-                q.jobs.extend(sub.drain(..).map(|d| (plan, d)));
+                let current = &w.plans[plan];
+                if added && let Some(dirs) = &w.dirs && !current.only_broken && let Some(age) = prune_age(&current.rules) {
+                    dirs.locked().extend(sub.iter().map(|(path, created)| EmptyCandidate {
+                        plan, path: path.clone(), created: *created, age,
+                    }));
+                }
+                q.jobs.extend(sub.drain(..).map(|(path, _)| (plan, path)));
                 if added || (q.busy == 0 && q.jobs.is_empty()) {
                     w.ready.notify_all();
                 }
-                if q.jobs.len() > q.idle + 1 { reserve_walker() } else { None }
+                if q.jobs.len() > q.idle + 1 { reserve_walker(w.dirs.is_some()) } else { None }
             }
         };
         match outcome {
@@ -1053,12 +1204,13 @@ where
     }
 }
 
-fn list<A, F>(p: &Plan, plan: usize, dir: &Path, sub: &mut Vec<PathBuf>, acc: &mut A, stop: &AtomicBool, visit: &F) -> u64
+fn list<A, F>(p: &Plan, plan: usize, dir: &Path, sub: &mut Vec<(PathBuf, u64)>, acc: &mut A, stop: &AtomicBool, visit: &F) -> u64
 where
     F: Fn(Match<'_>, &mut A),
 {
     let Ok(entries) = fs::read_dir(dir) else { return 1 };
     let nested = dir != p.root;
+    let recurse = p.rules.iter().any(|rule| rule.recurse);
     let mut skipped = 0;
     for entry in entries {
         if stop.load(Ordering::Relaxed) {
@@ -1068,14 +1220,14 @@ where
             skipped += 1;
             continue;
         };
-        if fsx::attrs_reparse(meta.file_attributes()) {
+        if fsx::attrs_reparse(meta.file_attributes()) || fsx::attrs_cloud(meta.file_attributes()) {
             continue;
         }
         if meta.is_dir() {
-            if p.recursive_age.is_some() {
+            if recurse {
                 let path = entry.path();
                 if !data::is_own(&path) {
-                    sub.push(path);
+                    sub.push((path, meta.creation_time()));
                 }
             }
         } else if meta.is_file() && let Some(age) = p.file_age(&entry, &meta, nested) {

@@ -173,7 +173,11 @@ pub fn set_blocked(hive: Hive, clsid: &str, on: bool) -> io::Result<()> {
         return hive.create(BLOCKED)?.set_value(clsid, &"");
     }
     let Some(read) = ignore_missing_open(hive.open(BLOCKED))? else { return Ok(()) };
-    let names: Vec<String> = read.enum_values().flatten().map(|v| v.0).filter(|n| n.eq_ignore_ascii_case(clsid)).collect();
+    let mut names = Vec::new();
+    for item in read.enum_values() {
+        let (name, _) = item?;
+        if name.eq_ignore_ascii_case(clsid) { names.push(name); }
+    }
     if names.is_empty() {
         return Ok(());
     }
@@ -189,14 +193,8 @@ pub fn set_enabled(e: &mut StartupEntry, enable: bool) -> io::Result<()> {
     let handler = locate(e.hive, &e.key_path).ok_or_else(|| io::Error::other("bad entry"))?;
     if handler {
         if enable {
-            let mut denied = false;
             for hive in [Hive::Machine, Hive::User] {
-                if let Err(err) = set_blocked(hive, &e.value_name, false) {
-                    denied |= err.kind() == io::ErrorKind::PermissionDenied;
-                }
-            }
-            if denied {
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "access denied"));
+                set_blocked(hive, &e.value_name, false)?;
             }
         } else {
             set_blocked(e.hive, &e.value_name, true)?;

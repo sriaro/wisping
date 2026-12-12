@@ -83,6 +83,11 @@ fn entry(root: &RegKey, name: &str) -> Option<StartupEntry> {
     })
 }
 
+pub(super) fn current(item: &StartupEntry) -> Option<StartupEntry> {
+    if !valid_name(&item.value_name) { return None; }
+    entry(&Hive::Machine.open(SERVICES).ok()?, &item.value_name)
+}
+
 pub fn list() -> Vec<StartupEntry> {
     let Ok(root) = Hive::Machine.open(SERVICES) else { return Vec::new() };
     let names: Vec<String> = root.enum_keys().flatten().collect();
