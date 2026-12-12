@@ -3,9 +3,9 @@ use std::path::{Path as FsPath, PathBuf};
 
 mod header;
 
-use tiny_skia::{Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point, RadialGradient, SpreadMode, Transform};
+use tiny_skia::{Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point, SpreadMode, Transform};
 
-const SIZES: [u32; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
+const SIZES: [u32; 15] = [256, 128, 96, 80, 72, 64, 56, 48, 40, 36, 32, 28, 24, 20, 16];
 
 fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
     Color::from_rgba8(r, g, b, (a * 255.0).round() as u8)
@@ -27,20 +27,25 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
     pb.finish().unwrap()
 }
 
-fn sparkle(cx: f32, cy: f32, radius: f32, pinch: f32) -> Path {
-    let c = radius * pinch;
+fn sparkle(fold: bool) -> Path {
     let mut pb = PathBuilder::new();
-    pb.move_to(cx, cy - radius);
-    pb.quad_to(cx + c, cy - c, cx + radius, cy);
-    pb.quad_to(cx + c, cy + c, cx, cy + radius);
-    pb.quad_to(cx - c, cy + c, cx - radius, cy);
-    pb.quad_to(cx - c, cy - c, cx, cy - radius);
+    pb.move_to(-0.26, 0.45);
+    pb.cubic_to(-0.4, 0.24, -0.57, 0.18, -0.92, 0.08);
+    pb.cubic_to(-1.02, 0.05, -1.02, -0.05, -0.92, -0.08);
+    pb.cubic_to(-0.36, -0.24, -0.24, -0.36, -0.08, -0.92);
+    pb.cubic_to(-0.05, -1.02, 0.05, -1.02, 0.08, -0.92);
+    pb.cubic_to(0.14, -0.71, 0.18, -0.57, 0.26, -0.45);
+    if fold {
+        pb.cubic_to(0.43, 0.04, -0.43, -0.04, -0.26, 0.45);
+    } else {
+        pb.cubic_to(0.4, -0.24, 0.57, -0.18, 0.92, -0.08);
+        pb.cubic_to(1.02, -0.05, 1.02, 0.05, 0.92, 0.08);
+        pb.cubic_to(0.36, 0.24, 0.24, 0.36, 0.08, 0.92);
+        pb.cubic_to(0.05, 1.02, -0.05, 1.02, -0.08, 0.92);
+        pb.cubic_to(-0.14, 0.71, -0.18, 0.57, -0.26, 0.45);
+    }
     pb.close();
     pb.finish().unwrap()
-}
-
-fn circle(cx: f32, cy: f32, r: f32) -> Path {
-    PathBuilder::from_circle(cx, cy, r).unwrap()
 }
 
 fn solid(color: Color) -> Paint<'static> {
@@ -60,48 +65,38 @@ fn gradient(a: (f32, f32), b: (f32, f32), stops: &[(f32, Color)]) -> Paint<'stat
 }
 
 fn render(px: u32) -> Pixmap {
-    let mut pm = Pixmap::new(px, px).unwrap();
-    let s = px as f32 / 256.0;
-    let t = Transform::from_scale(s, s);
-
-    let body = rounded_rect(10.0, 10.0, 236.0, 236.0, 60.0);
-    let base = gradient((20.0, 14.0), (236.0, 246.0), &[(0.0, rgba(0x2b, 0xe0, 0xc9, 1.0)), (0.55, rgba(0x2f, 0x9b, 0xe8, 1.0)), (1.0, rgba(0x3b, 0x5b, 0xf0, 1.0))]);
-    pm.fill_path(&body, &base, FillRule::Winding, t, None);
-
-    let glow = Paint {
-        shader: RadialGradient::new(
-            Point::from_xy(70.0, 40.0),
-            0.0,
-            Point::from_xy(70.0, 40.0),
-            190.0,
-            vec![GradientStop::new(0.0, rgba(255, 255, 255, 0.42)), GradientStop::new(1.0, rgba(255, 255, 255, 0.0))],
-            SpreadMode::Pad,
-            Transform::identity(),
-        )
-        .unwrap(),
-        anti_alias: true,
-        ..Paint::default()
+    const LEFT: u32 = 92;
+    const TOP: u32 = 94;
+    const SIDE: u32 = 1092;
+    const AREA: u32 = SIDE * SIDE;
+    static ART: std::sync::OnceLock<Pixmap> = std::sync::OnceLock::new();
+    let source = ART.get_or_init(|| Pixmap::decode_png(include_bytes!("../wisping.png")).unwrap());
+    assert!(LEFT + SIDE <= source.width() && TOP + SIDE <= source.height());
+    let span = |i: u32| {
+        let start = i * SIDE;
+        let end = start + SIDE;
+        (start / px..end.div_ceil(px)).map(move |p| {
+            let overlap = end.min((p + 1) * px) - start.max(p * px);
+            (p, overlap)
+        })
     };
-    pm.fill_path(&body, &glow, FillRule::Winding, t, None);
-
-    let sheen = rounded_rect(14.0, 14.0, 228.0, 118.0, 56.0);
-    let sheen_paint = gradient((0.0, 14.0), (0.0, 132.0), &[(0.0, rgba(255, 255, 255, 0.30)), (1.0, rgba(255, 255, 255, 0.0))]);
-    pm.fill_path(&sheen, &sheen_paint, FillRule::Winding, t, None);
-
-    let rim = rounded_rect(11.5, 11.5, 233.0, 233.0, 58.5);
-    let stroke = tiny_skia::Stroke { width: 3.0, ..tiny_skia::Stroke::default() };
-    let rim_paint = gradient((0.0, 10.0), (0.0, 246.0), &[(0.0, rgba(255, 255, 255, 0.70)), (0.5, rgba(255, 255, 255, 0.10)), (1.0, rgba(255, 255, 255, 0.28))]);
-    pm.stroke_path(&rim, &rim_paint, &stroke, t, None);
-
-    let shadow = solid(rgba(8, 30, 90, 0.28));
-    pm.fill_path(&sparkle(118.0, 140.0, 80.0, 0.17), &shadow, FillRule::Winding, t, None);
-    let white = solid(rgba(255, 255, 255, 1.0));
-    pm.fill_path(&sparkle(116.0, 130.0, 80.0, 0.17), &white, FillRule::Winding, t, None);
-    let small = solid(rgba(255, 255, 255, 0.96));
-    pm.fill_path(&sparkle(188.0, 64.0, 32.0, 0.17), &small, FillRule::Winding, t, None);
-    let dot = solid(rgba(255, 255, 255, 0.82));
-    pm.fill_path(&circle(190.0, 196.0, 9.0), &dot, FillRule::Winding, t, None);
-    pm
+    let mut image = Pixmap::new(px, px).unwrap();
+    for (row, line) in image.data_mut().chunks_exact_mut(4 * px as usize).enumerate() {
+        for (col, pixel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let mut sums = [0u32; 4];
+            for (y, wy) in span(row as u32) {
+                for (x, wx) in span(col as u32) {
+                    let p = source.pixel(LEFT + x, TOP + y).unwrap();
+                    if p.alpha() <= 4 { continue; }
+                    for (sum, channel) in sums.iter_mut().zip([p.red(), p.green(), p.blue(), p.alpha()]) {
+                        *sum += wx * wy * u32::from(channel);
+                    }
+                }
+            }
+            *pixel = sums.map(|sum| ((sum + AREA / 2) / AREA) as u8);
+        }
+    }
+    image
 }
 
 struct ShadowSpec {

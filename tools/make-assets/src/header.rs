@@ -4,16 +4,16 @@ use std::io::BufWriter;
 use std::path::Path as FsPath;
 
 use tiny_skia::{Color, FillRule, FilterQuality, GradientStop, Paint, PathBuilder, Pixmap, PixmapPaint, Point, RadialGradient, SpreadMode, Transform};
-use ttf_parser::{Face, OutlineBuilder, Tag};
+use ttf_parser::{Face, OutlineBuilder};
 
-use super::{gradient, render, rgba, sparkle};
+use super::{gradient, render, rgba, solid, sparkle};
 
 const SCALE: f32 = 2.0;
 const HEIGHT: f32 = 152.0;
 const ICON: f32 = 120.0;
-const GAP: f32 = 26.0;
-const FONT_SIZE: f32 = 92.0;
-const TRACKING: f32 = -0.012;
+const GAP: f32 = 16.0;
+const FONT_SIZE: f32 = 105.5;
+const TRACKING: f32 = -0.022;
 const TAIL: f32 = 72.0;
 const MARGIN: f32 = 10.0;
 const FPS: u16 = 50;
@@ -100,11 +100,12 @@ fn tone(u: f32, a: f32) -> Color {
     rgba(mix(TEAL.0, BLUE.0), mix(TEAL.1, BLUE.1), mix(TEAL.2, BLUE.2), a)
 }
 
-fn solid(color: Color) -> Paint<'static> {
-    let mut p = Paint::default();
-    p.set_color(color);
-    p.anti_alias = true;
-    p
+fn radial(center: Point, radius: f32, stops: Vec<GradientStop>) -> Paint<'static> {
+    Paint {
+        shader: RadialGradient::new(center, 0.0, center, radius, stops, SpreadMode::Pad, Transform::identity()).unwrap(),
+        anti_alias: true,
+        ..Paint::default()
+    }
 }
 
 struct Scene<'a> {
@@ -133,7 +134,7 @@ impl Scene<'_> {
 
     fn stars(&self) -> [(f32, f32, f32); 3] {
         let (ex, sky) = (self.end(), self.baseline() - self.mark.cap);
-        [(ex + 30.0, sky + 10.0, 17.0), (ex + 54.0, sky + 40.0, 9.0), (ex + 24.0, sky + 52.0, 5.5)]
+        [(ex + 30.0, sky + 10.0, 18.5), (ex + 54.0, sky + 40.0, 10.0), (ex + 24.0, sky + 51.0, 4.5)]
     }
 
     fn shade(&self, x: f32) -> f32 {
@@ -166,29 +167,38 @@ impl Scene<'_> {
         let screen = Transform::from_scale(SCALE, SCALE);
         let r = r * scale;
         if glow > 0.0 {
-            let halo = Paint {
-                shader: RadialGradient::new(
-                    Point::from_xy(cx, cy),
-                    0.0,
-                    Point::from_xy(cx, cy),
-                    r * 1.9,
-                    vec![GradientStop::new(0.0, tone(self.shade(cx), 0.36 * glow * alpha)), GradientStop::new(1.0, tone(self.shade(cx), 0.0))],
-                    SpreadMode::Pad,
-                    Transform::identity(),
-                )
-                .unwrap(),
-                anti_alias: true,
-                ..Paint::default()
-            };
+            let halo = radial(Point::from_xy(cx, cy), r * 1.9, vec![
+                GradientStop::new(0.0, tone(self.shade(cx), 0.36 * glow * alpha)),
+                GradientStop::new(1.0, tone(self.shade(cx), 0.0)),
+            ]);
             pm.fill_path(&PathBuilder::from_circle(cx, cy, r * 1.9).unwrap(), &halo, FillRule::Winding, screen, None);
         }
-        let ex = self.end();
-        let paint = gradient((ex, 0.0), (ex + TAIL, HEIGHT), &[(0.0, tone(0.0, alpha)), (1.0, tone(1.0, alpha))]);
         if round {
-            pm.fill_path(&PathBuilder::from_circle(cx, cy, r * 0.62).unwrap(), &paint, FillRule::Winding, screen, None);
+            let bead = radial(Point::from_xy(-0.32, -0.42), 1.58, vec![
+                GradientStop::new(0.0, rgba(230, 255, 255, alpha)),
+                GradientStop::new(0.32, rgba(96, 236, 225, alpha)),
+                GradientStop::new(0.72, rgba(30, 165, 249, alpha)),
+                GradientStop::new(1.0, rgba(14, 90, 236, alpha)),
+            ]);
+            let at = Transform::from_scale(r, r).post_translate(cx, cy).post_scale(SCALE, SCALE);
+            pm.fill_path(&PathBuilder::from_circle(0.0, 0.0, 1.0).unwrap(), &bead, FillRule::Winding, at, None);
         } else {
-            let at = Transform::from_rotate_at(spin, cx, cy).post_scale(SCALE, SCALE);
-            pm.fill_path(&sparkle(cx, cy, r, 0.17), &paint, FillRule::Winding, at, None);
+            let at = Transform::from_scale(r, r).post_rotate(spin).post_translate(cx, cy).post_scale(SCALE, SCALE);
+            let blue = gradient((-0.25, -0.34), (0.38, 0.7), &[
+                (0.0, rgba(0, 135, 175, alpha)),
+                (0.36, rgba(42, 182, 239, alpha)),
+                (0.56, rgba(108, 214, 255, alpha)),
+                (0.84, rgba(20, 127, 254, alpha)),
+                (1.0, rgba(0, 84, 233, alpha)),
+            ]);
+            let mint = gradient((-0.46, -0.55), (0.08, 0.12), &[
+                (0.0, rgba(41, 184, 199, alpha)),
+                (0.27, rgba(104, 244, 220, alpha)),
+                (0.72, rgba(142, 230, 247, alpha)),
+                (1.0, rgba(225, 255, 255, alpha)),
+            ]);
+            pm.fill_path(&sparkle(false), &blue, FillRule::Winding, at, None);
+            pm.fill_path(&sparkle(true), &mint, FillRule::Winding, at, None);
         }
     }
 }
@@ -207,7 +217,7 @@ fn frame(sc: &Scene, t: f32) -> Pixmap {
     for i in 0..sc.mark.glyphs.len() {
         let u = (t - 0.3 - 0.065 * i as f32) / 0.5;
         if u > 0.0 {
-            sc.glyph(&mut pm, i, 26.0 * (1.0 - out_cubic(u)), clamp01(u * 1.6));
+            sc.glyph(&mut pm, i, 21.0 * (1.0 - out_cubic(u)), clamp01(u * 1.6));
         }
     }
     for (k, s) in sc.stars().into_iter().enumerate() {
@@ -299,15 +309,13 @@ fn write_apng(path: &FsPath, still: &Pixmap, frames: &[Pixmap]) {
 
 pub fn write(dir: &FsPath) {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:/Windows".into());
-    let data = fs::read(FsPath::new(&windir).join("Fonts").join("SegUIVar.ttf")).expect("Segoe UI Variable");
-    let mut face = Face::parse(&data, 0).expect("font");
-    face.set_variation(Tag::from_bytes(b"wght"), 600.0);
-    face.set_variation(Tag::from_bytes(b"opsz"), 36.0);
+    let data = fs::read(FsPath::new(&windir).join("Fonts").join("calibriz.ttf")).expect("Calibri Bold Italic");
+    let face = Face::parse(&data, 0).expect("font");
     let mark = wordmark(&face, "Wisping");
     let width = (MARGIN + ICON + GAP + mark.width + TAIL + MARGIN).ceil();
     let icon = render((ICON * SCALE) as u32);
     fs::create_dir_all(dir).unwrap();
-    for (name, ink) in [("header-light.png", rgba(0x1f, 0x23, 0x28, 1.0)), ("header-dark.png", rgba(0xf0, 0xf6, 0xfc, 1.0))] {
+    for (name, ink) in [("header-light.png", rgba(0x16, 0x24, 0x3b, 1.0)), ("header-dark.png", rgba(0xeb, 0xf5, 0xff, 1.0))] {
         let sc = Scene { mark: &mark, ink, icon: &icon, width };
         let count = (LOOP * FPS as f32).round() as u32;
         let frames: Vec<Pixmap> = (0..count).map(|i| frame(&sc, i as f32 / FPS as f32)).collect();

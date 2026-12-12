@@ -1839,7 +1839,7 @@ fn brand_surface(dpi: u32) -> Option<Surface> {
     let mut image = null_mut();
     let drawn = unsafe {
         let loaded = GdipLoadImageFromStream(&stream, &mut image).0 == 0 && !image.is_null();
-        let rendered = loaded && GdipSetInterpolationMode(canvas.0, InterpolationModeBilinear).0 == 0
+        let rendered = loaded && GdipSetInterpolationMode(canvas.0, InterpolationModeHighQualityBilinear).0 == 0
             && GdipSetPixelOffsetMode(canvas.0, PixelOffsetModeHalf).0 == 0
             && GdipDrawImageRect(canvas.0, image, 0.0, 0.5, diameter, diameter).0 == 0;
         if !image.is_null() { let _ = GdipDisposeImage(image); }
