@@ -29,13 +29,7 @@ fn writable(dir: &Path) -> bool {
 fn writable_in(dir: &fsx::PinnedDir) -> bool {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = format!(".wisping-write-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-    match dir.create_file(name.as_ref()) {
-        Ok(file) => {
-            drop(file);
-            dir.remove_file(name.as_ref()).is_ok()
-        }
-        Err(_) => false,
-    }
+    dir.probe_write(name.as_ref()).is_ok()
 }
 
 fn fallback_base() -> PathBuf {
@@ -425,7 +419,12 @@ pub fn set_location(new: &Path) -> std::io::Result<()> {
             return Err(std::io::Error::other("nowrite"));
         }
         let configuration = settings::FILE.as_ref();
-        let source_has_settings = source.as_ref().map(|dir| dir.has_plain_entry(configuration)).transpose()?.unwrap_or(false);
+        let source_has_settings = source.as_ref().map(settings::Settings::snapshot).transpose()?.flatten().is_some();
+        let destination_settings = if source_has_settings {
+            None
+        } else {
+            settings::Settings::for_location(&destination, source.as_ref())?
+        };
         if let Some(source) = &source {
             if source_has_settings && destination.has_plain_entry(configuration)? {
                 matching_file(&mut source.read_file(configuration)?, &destination, configuration)?;
@@ -436,7 +435,6 @@ pub fn set_location(new: &Path) -> std::io::Result<()> {
             }).collect();
             copy_data(source, &destination, &controls, &mut copies, &mut moved_files, &mut moved_dirs, &mut created_dirs)?;
         }
-        let destination_settings = if source_has_settings { None } else { settings::Settings::for_location(&destination)? };
         drop(source);
         drop(destination);
         let adopting = destination_settings.is_some();
@@ -475,17 +473,20 @@ pub fn reset_location() -> std::io::Result<()> {
 }
 
 pub struct BackupDir {
-    path: PathBuf,
+    pin: Option<fsx::PinnedDir>,
+    guard: fsx::DirectoryCleanup,
     discard: bool,
     _location: RwLockReadGuard<'static, ()>,
 }
 
+impl BackupDir {
+    pub(super) fn retained(&self) -> bool { !self.discard }
+}
+
 impl Drop for BackupDir {
     fn drop(&mut self) {
-        if !self.discard { return; }
-        if let (Some(parent), Some(id)) = (self.path.parent(), self.path.file_name().and_then(|name| name.to_str())) {
-            let _ = super::backups::discard(parent, id);
-        }
+        drop(self.pin.take());
+        let _ = super::backups::finish(&self.guard, self.discard);
     }
 }
 
@@ -493,7 +494,7 @@ impl std::ops::Deref for BackupDir {
     type Target = Path;
 
     fn deref(&self) -> &Path {
-        &self.path
+        self.guard.path()
     }
 }
 
@@ -511,8 +512,10 @@ pub fn new_backup_dir() -> std::io::Result<BackupDir> {
                     let _ = target.remove();
                     return Err(e);
                 }
-                let _ = super::backups::prune(&parent, 100);
-                return Ok(BackupDir { path: target.path().to_path_buf(), discard: !settings::backups_on(), _location: location });
+                let guard = target.migration_directory()?;
+                drop(target);
+                let pin = guard.pin()?;
+                return Ok(BackupDir { pin: Some(pin), guard, discard: !settings::backups_on(), _location: location });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -586,12 +589,7 @@ fn write_settings(contents: &[u8]) -> io::Result<()> {
     }
     let directory = fsx::PinnedDir::open(&ensure_root())?;
     let name = settings::FILE.as_ref();
-    match read_file_text(&directory, name, settings::MAX_BYTES) {
-        Ok(text) if settings::recognized(&text) => {}
-        Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings format")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
+    settings::Settings::snapshot(&directory)?;
     directory.replace_file(name, contents)
 }
 

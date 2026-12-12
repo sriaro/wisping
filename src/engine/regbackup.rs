@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use winreg::RegKey;
 use winreg::enums::*;
@@ -83,12 +83,28 @@ pub fn has_value(key: &RegKey, name: &str) -> bool {
     key.get_raw_value(name).is_ok()
 }
 
-fn reserve(dir: &fsx::PinnedDir) -> io::Result<(PathBuf, fs::File)> {
-    let start = fs::read_dir(dir.path()).map(|rd| rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("reg"))).count()).unwrap_or(0) + 1;
+fn publish(dir: &Path, text: &str) -> io::Result<()> {
+    let bytes: Vec<u8> = [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    let elevated = sys::elevation()?;
+    let dir = fsx::PinnedDir::open(dir)?;
+    let mut start = 1;
+    let mut total = backups::registry_total(0, bytes.len() as u64)?;
+    for entry in fs::read_dir(dir.path())? {
+        let entry = entry?;
+        if entry.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("reg")) {
+            total = backups::registry_total(total, entry.metadata()?.len())?;
+            start += 1;
+        }
+    }
     for n in start..start + 1000 {
-        let name = format!("{:04}.reg", n);
-        match dir.create_file(name.as_ref()) {
-            Ok(file) => return Ok((dir.path().join(name), file)),
+        let name = format!("{n:04}.reg");
+        match dir.pending_file(name.as_ref(), |file| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            if elevated { integrity::record(&dir.path().join(&name), &bytes)?; }
+            Ok(())
+        }) {
+            Ok(mut file) => { file.commit(); return Ok(()); }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -96,39 +112,19 @@ fn reserve(dir: &fsx::PinnedDir) -> io::Result<(PathBuf, fs::File)> {
     Err(io::Error::other("could not create a backup file"))
 }
 
-fn publish(dir: &Path, text: &str) -> io::Result<()> {
-    let bytes: Vec<u8> = [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
-    if bytes.len() as u64 > backups::MAX_FILE {
-        return Err(io::Error::other("backup is too large"));
-    }
-    let elevated = sys::elevation()?;
-    let dir = fsx::PinnedDir::open(dir)?;
-    let (path, mut file) = reserve(&dir)?;
-    let result = file.write_all(&bytes).and_then(|_| file.sync_all()).and_then(|_| {
-        if elevated { integrity::record(&path, &bytes) } else { Ok(()) }
-    });
-    if result.is_err() {
-        drop(file);
-        if let Some(name) = path.file_name() {
-            let _ = dir.remove_file(name);
-        }
-    }
-    result
-}
-
 pub fn plain_name(text: &str) -> bool {
     !text.chars().any(|c| c.is_control())
 }
 
-fn check_key_path(path: &str) -> io::Result<()> {
-    if path.is_empty() || !plain_name(path) || path.contains(['[', ']']) {
+fn check_key_path(hive: Hive, path: &str) -> io::Result<()> {
+    if !plain_name(path) || path.contains(['[', ']']) || !backups::own_key(&format!("{}\\{path}", hive.long_name())) {
         return Err(io::Error::other("bad key name"));
     }
     Ok(())
 }
 
 pub fn export_key(hive: Hive, path: &str, dir: &Path) -> io::Result<()> {
-    check_key_path(path)?;
+    check_key_path(hive, path)?;
     let tree = target::Tree::open(hive.open(path)?, KEY_READ | KEY_WOW64_64KEY)?;
     publish(dir, &tree_snapshot(hive, path, &tree)?)
 }
@@ -141,7 +137,7 @@ fn tree_snapshot(hive: Hive, path: &str, tree: &target::Tree) -> io::Result<Stri
     let mut text = "Windows Registry Editor Version 5.00\r\n".to_string();
     for (relative, key) in tree.entries() {
         let path = if relative.is_empty() { path.to_string() } else { format!("{path}\\{relative}") };
-        check_key_path(&path)?;
+        check_key_path(hive, &path)?;
         let _ = write!(text, "\r\n[{}\\{}]\r\n", hive.long_name(), path);
         if text.len() as u64 > backups::MAX_FILE {
             return Err(io::Error::other("backup is too large"));
@@ -222,6 +218,7 @@ pub fn value_line(name: &str, vtype: &RegType, bytes: &[u8]) -> io::Result<Strin
     let data = match vtype {
         REG_SZ => sz_data(bytes),
         REG_EXPAND_SZ => hex(2, bytes),
+        REG_BINARY => hex(3, bytes),
         REG_DWORD => match bytes.try_into() {
             Ok(raw) => format!("dword:{:08x}", u32::from_le_bytes(raw)),
             Err(_) if bytes.len() > 4 => hex(4, bytes),
@@ -233,8 +230,13 @@ pub fn value_line(name: &str, vtype: &RegType, bytes: &[u8]) -> io::Result<Strin
 }
 
 pub(super) fn export_open_value(hive: Hive, key_path: &str, key: &RegKey, value_name: &str, dir: &Path) -> io::Result<()> {
-    check_key_path(key_path)?;
+    check_key_path(hive, key_path)?;
     let raw = key.get_raw_value(value_name)?;
+    if hive == Hive::User && let Some(name) = super::tools::gamebar_name(key_path)
+        && (!name.eq_ignore_ascii_case(value_name) || raw.vtype != REG_DWORD || raw.bytes.len() != 4)
+    {
+        return Err(io::Error::other("unexpected Game Bar setting"));
+    }
     let line = value_line(value_name, &raw.vtype, &raw.bytes)?;
     let text = format!("Windows Registry Editor Version 5.00\r\n\r\n[{}\\{}]\r\n{}\r\n", hive.long_name(), key_path, line);
     publish(dir, &text)

@@ -47,12 +47,21 @@ pub const TOOLS: [ToolInfo; 6] = [
     ToolInfo { id: "tray", icon: "refresh", tint: 1, toggle: false, admin: false },
 ];
 
+fn current_dword(key: &winreg::RegKey, name: &str) -> io::Result<Option<u32>> {
+    let Some(value) = missing_ok(key.get_raw_value(name))? else { return Ok(None) };
+    if value.vtype != winreg::enums::REG_DWORD { return Err(io::Error::other("unexpected value type")); }
+    let bytes = value.bytes.as_ref().try_into().map_err(|_| io::Error::other("unexpected value size"))?;
+    Ok(Some(u32::from_le_bytes(bytes)))
+}
+
 fn set_policy(p: &Policy, on: bool) -> io::Result<()> {
     let hive = Hive::Machine;
     if !sys::is_admin() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "needs administrator rights"));
     }
     let keys: Vec<&str> = std::iter::once(p.key).chain(p.mirror).collect();
+    let ids: Vec<String> = keys.iter().map(|k| format!("{}|{}|{}", hive.short_name(), k.to_lowercase(), p.name.to_lowercase())).collect();
+    let marks = read_marks(&ids)?;
     let mut opened: Vec<Option<winreg::RegKey>> = keys.iter().map(|path| {
         if on {
             hive.create(path).map(Some)
@@ -64,34 +73,32 @@ fn set_policy(p: &Policy, on: bool) -> io::Result<()> {
             }
         }
     }).collect::<io::Result<_>>()?;
-    let state: Vec<(bool, Option<u32>)> = opened.iter().map(|key| key.as_ref()
-        .map(|key| (regbackup::has_value(key, p.name), regbackup::read_dword(key, p.name)))
-        .unwrap_or((false, None))).collect();
-    if state.iter().any(|s| s.0 && s.1.is_none()) {
-        return Err(io::Error::other("unexpected value type"));
-    }
-    let ids: Vec<String> = keys.iter().map(|k| format!("{}|{}|{}", hive.short_name(), k.to_lowercase(), p.name.to_lowercase())).collect();
-    let mut marks = read_marks();
-    let mark_of = |marks: &[(String, Option<u32>)], i: usize| marks.iter().find(|m| m.0 == ids[i]).map(|m| m.1);
+    let state: Vec<Option<u32>> = opened.iter().map(|key| match key {
+        Some(key) => current_dword(key, p.name),
+        None => Ok(None),
+    }).collect::<io::Result<_>>()?;
     let missing_key = || io::Error::other("key missing");
     if on {
-        let present: Vec<usize> = (0..keys.len()).filter(|&i| state[i].0).collect();
+        let present: Vec<usize> = (0..keys.len()).filter(|&i| state[i].is_some()).collect();
         backup_values(hive, &keys, &opened, &present, p.name)?;
+        let store = regbackup::integrity::protected_store(POLICY_STORE)?;
         for (i, id) in ids.iter().enumerate() {
-            if mark_of(&marks, i).is_none() { marks.push((id.clone(), state[i].1)); }
+            if matches!(marks[i], PolicyMark::Unknown) {
+                store.set_value(id, &state[i].map_or_else(|| "none".to_string(), |v| v.to_string()))?;
+            }
         }
-        write_marks(&marks)?;
         for key in &opened { key.as_ref().ok_or_else(missing_key)?.set_value(p.name, &p.value)?; }
         return Ok(());
     }
     let acts: Vec<(usize, Option<u32>)> = state.iter().enumerate().take(keys.len()).filter_map(|(i, e)| {
-        match mark_of(&marks, i).or((i == 0).then_some(None)) {
-            Some(None) if e.1 == Some(p.value) => Some((i, None)),
-            Some(Some(prev)) if e.1 != Some(prev) => Some((i, Some(prev))),
+        match marks[i] {
+            PolicyMark::Unknown if i == 0 && *e == Some(p.value) => Some((i, None)),
+            PolicyMark::Saved(None) if *e == Some(p.value) => Some((i, None)),
+            PolicyMark::Saved(Some(prev)) if *e != Some(prev) => Some((i, Some(prev))),
             _ => None,
         }
     }).collect();
-    let present: Vec<usize> = acts.iter().map(|a| a.0).filter(|&i| state[i].0).collect();
+    let present: Vec<usize> = acts.iter().map(|a| a.0).filter(|&i| state[i].is_some()).collect();
     backup_values(hive, &keys, &opened, &present, p.name)?;
     for &(i, restore) in &acts {
         match restore {
@@ -102,8 +109,11 @@ fn set_policy(p: &Policy, on: bool) -> io::Result<()> {
             None => opened[i].as_ref().ok_or_else(missing_key)?.delete_value(p.name)?,
         }
     }
-    marks.retain(|m| !ids.contains(&m.0));
-    write_marks(&marks)?;
+    if let Some(store) = regbackup::integrity::open_protected(POLICY_STORE, true)? {
+        for (id, mark) in ids.iter().zip(&marks) {
+            if matches!(mark, PolicyMark::Saved(_)) { missing_ok(store.delete_value(id))?; }
+        }
+    }
     if acts.iter().any(|a| a.0 == 0 && a.1.is_none()) && let Some(key) = opened[0].as_ref()
         && key.enum_values().next().is_none() && key.enum_keys().next().is_none()
     {
@@ -114,22 +124,29 @@ fn set_policy(p: &Policy, on: bool) -> io::Result<()> {
 
 const POLICY_STORE: &str = "SOFTWARE\\Wisping\\PolicyState";
 
-fn read_marks() -> Vec<(String, Option<u32>)> {
-    let Ok(Some(key)) = regbackup::integrity::open_protected(POLICY_STORE, false) else { return Vec::new() };
-    key.enum_values().flatten().filter_map(|(n, _)| key.get_value::<String, _>(&n).ok().map(|v| (n, v.trim().parse().ok()))).collect()
+fn parse_mark(bytes: &[u8]) -> io::Result<Option<u32>> {
+    let invalid = || io::Error::other("invalid saved policy value");
+    if bytes.len() > 22 || !bytes.len().is_multiple_of(2) { return Err(invalid()); }
+    let text = regbackup::raw_string(bytes);
+    if !text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).eq(bytes.iter().copied()) { return Err(invalid()); }
+    if text == "none" { return Ok(None); }
+    if !text.bytes().all(|b| b.is_ascii_digit()) { return Err(invalid()); }
+    text.parse().map(Some).map_err(|_| invalid())
 }
 
-fn write_marks(marks: &[(String, Option<u32>)]) -> io::Result<()> {
-    let key = if marks.is_empty() {
-        let Some(key) = regbackup::integrity::open_protected(POLICY_STORE, true)? else { return Ok(()) };
-        key
-    } else {
-        regbackup::integrity::protected_store(POLICY_STORE)?
-    };
-    let stale: Vec<String> = key.enum_values().flatten().map(|(n, _)| n).filter(|n| !marks.iter().any(|m| m.0 == *n)).collect();
-    for name in stale { key.delete_value(name)?; }
-    for (id, v) in marks { key.set_value(id, &v.map_or_else(|| "none".to_string(), |v| v.to_string()))?; }
-    Ok(())
+#[derive(Clone, Copy)]
+enum PolicyMark {
+    Unknown,
+    Saved(Option<u32>),
+}
+
+fn read_marks(ids: &[String]) -> io::Result<Vec<PolicyMark>> {
+    let Some(store) = regbackup::integrity::open_protected(POLICY_STORE, false)? else { return Ok(vec![PolicyMark::Unknown; ids.len()]) };
+    ids.iter().map(|id| {
+        let Some(value) = missing_ok(store.get_raw_value(id))? else { return Ok(PolicyMark::Unknown) };
+        if value.vtype != winreg::enums::REG_SZ { return Err(io::Error::other("unexpected saved policy type")); }
+        parse_mark(&value.bytes).map(PolicyMark::Saved)
+    }).collect()
 }
 
 fn backup_values(hive: Hive, keys: &[&str], opened: &[Option<winreg::RegKey>], idx: &[usize], name: &str) -> io::Result<()> {
@@ -150,11 +167,59 @@ pub fn is_on(id: &str) -> bool {
     })
 }
 
+pub(super) fn gamebar_name(path: &str) -> Option<&'static str> {
+    GAMEBAR_FLAGS.iter().find_map(|&(key, name)| key.eq_ignore_ascii_case(path).then_some(name))
+}
+
+fn apply_gamebar(
+    previous: [Option<u32>; 2], value: u32,
+    mut replace: impl FnMut(usize, Option<u32>, Option<u32>) -> io::Result<()>,
+) -> Result<(), (io::Error, Option<io::Error>)> {
+    let next = Some(value);
+    let change_first = previous[0] != next;
+    if change_first { replace(0, previous[0], next).map_err(|error| (error, None))?; }
+    if previous[1] != next && let Err(error) = replace(1, previous[1], next) {
+        let rollback = if change_first { replace(0, next, previous[0]).err() } else { None };
+        return Err((error, rollback));
+    }
+    Ok(())
+}
+
+fn gamebar_error((error, rollback): (io::Error, Option<io::Error>)) -> io::Error {
+    match rollback {
+        Some(rollback) => io::Error::other(format!("{error}. Could not restore the first setting: {rollback}")),
+        None => error,
+    }
+}
+
+fn set_gamebar(on: bool) -> io::Result<()> {
+    let value = u32::from(!on);
+    let keys = [Hive::User.create(GAME_DVR)?, Hive::User.create(GAME_STORE)?];
+    let previous = [current_dword(&keys[0], GAMEBAR_FLAGS[0].1)?, current_dword(&keys[1], GAMEBAR_FLAGS[1].1)?];
+    if previous.iter().flatten().any(|&old| old != value) && super::settings::backups_on() {
+        let dir = data::new_backup_dir()?;
+        for (i, (path, name)) in GAMEBAR_FLAGS.iter().enumerate() {
+            if previous[i].is_some_and(|old| old != value) {
+                regbackup::export_open_value(Hive::User, path, &keys[i], name, &dir)?;
+            }
+        }
+    }
+    apply_gamebar(previous, value, |i, expected, next| {
+        let key = &keys[i];
+        let name = GAMEBAR_FLAGS[i].1;
+        if current_dword(key, name)? != expected { return Err(io::Error::other("changed")); }
+        match next {
+            Some(value) => key.set_value(name, &value),
+            None => key.delete_value(name),
+        }
+    }).map_err(gamebar_error)
+}
+
 pub fn set_on(id: &str, on: bool) -> io::Result<()> {
     if let Some(p) = POLICIES.iter().find(|p| p.id == id) {
         set_policy(p, on)?;
     } else if id == "gamebar" {
-        for (k, n) in GAMEBAR_FLAGS { Hive::User.create(k)?.set_value(n, &u32::from(!on))?; }
+        set_gamebar(on)?;
     } else {
         return Err(io::Error::other("unknown tool"));
     }
@@ -198,7 +263,7 @@ fn delete_tree(path: &str, backup_dir: &Path) -> io::Result<bool> {
 
 fn delete_value(path: &str, name: &str, backup_dir: &Path) -> io::Result<bool> {
     let Some(key) = missing_ok(Hive::User.open_write(path))? else { return Ok(false) };
-    if key.get_raw_value(name).is_err() { return Ok(false); }
+    if missing_ok(key.get_raw_value(name))?.is_none() { return Ok(false); }
     regbackup::export_open_value(Hive::User, path, &key, name, backup_dir)?;
     key.delete_value(name)?;
     Ok(true)
@@ -215,20 +280,7 @@ fn kill_explorer() {
     }
 }
 
-pub fn remove_empty_backup(backup_dir: &Path) {
-    if let (Some(parent), Some(name)) = (backup_dir.parent(), backup_dir.file_name()) {
-        let _ = super::fsx::PinnedDir::open(parent).and_then(|parent| parent.deletable_child(name))
-            .and_then(super::fsx::PinnedDir::remove);
-    }
-}
-
 pub fn run(id: &str, backup_dir: &Path) -> io::Result<bool> {
-    let result = run_tool(id, backup_dir);
-    remove_empty_backup(backup_dir);
-    result
-}
-
-fn run_tool(id: &str, backup_dir: &Path) -> io::Result<bool> {
     let changed = match id {
         "notify" => delete_tree(NOTIFY_SETTINGS, backup_dir)?,
         "tray" => {

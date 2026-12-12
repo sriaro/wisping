@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::io;
+use std::io::{self, Read};
 use std::path::PathBuf;
 
 use super::cleaner::CleanTarget;
@@ -12,6 +12,7 @@ pub struct Line<'a> {
 }
 
 const KEEP: usize = 20;
+const HEADER: &str = "Wisping - clean report ";
 
 pub fn write_clean(lines: &[Line]) -> Option<PathBuf> {
     let _location = data::use_location();
@@ -20,7 +21,7 @@ pub fn write_clean(lines: &[Line]) -> Option<PathBuf> {
     let directory = fsx::PinnedDir::create_private(&data::root()).and_then(|root| root.private_child("reports".as_ref())).ok()?;
     let mut out = String::new();
     let _ = write!(out,
-        "Wisping - clean report {:04}-{:02}-{:02} {:02}:{:02}:{:02}\r\n\r\n\
+        "{HEADER}{:04}-{:02}-{:02} {:02}:{:02}:{:02}\r\n\r\n\
          How cleaning works\r\n\
          - Only files inside the locations listed below are deleted, with the masks shown.\r\n\
          - Temp locations keep every file newer than the age shown. Junctions and symbolic links are never followed.\r\n\
@@ -84,12 +85,21 @@ pub fn write_clean(lines: &[Line]) -> Option<PathBuf> {
 fn report_id(name: &str) -> Option<(&str, u32)> {
     let stem = name.strip_prefix("clean-")?.strip_suffix(".txt")?;
     let (stamp, suffix) = stem.split_at_checked(15)?;
-    if !stamp.bytes().enumerate().all(|(i, b)| if i == 8 { b == b'-' } else { b.is_ascii_digit() }) { return None; }
+    if !sys::valid_stamp(stamp) { return None; }
     if suffix.is_empty() { return Some((stamp, 0)); }
     let digits = suffix.strip_prefix('_')?;
     if digits.len() != 10 || !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
     let sequence: u32 = digits.parse().ok()?;
     (sequence > 0).then_some((stamp, sequence))
+}
+
+fn open_report(directory: &fsx::PinnedDir, name: &str) -> io::Result<std::fs::File> {
+    let mut file = directory.open_removable_file(name.as_ref(), true)?;
+    fsx::ensure_default_stream(&file)?;
+    let mut head = [0; HEADER.len()];
+    file.read_exact(&mut head)?;
+    if head != HEADER.as_bytes() { return Err(io::Error::other("unrecognized report")); }
+    Ok(file)
 }
 
 fn save_report(directory: &fsx::PinnedDir, stamp: &str, bytes: &[u8]) -> io::Result<PathBuf> {
@@ -102,8 +112,10 @@ fn save_report(directory: &fsx::PinnedDir, stamp: &str, bytes: &[u8]) -> io::Res
         let entry = entry?;
         let Ok(name) = entry.file_name().into_string() else { continue };
         let Some((date, serial)) = report_id(&name) else { continue };
-        if date == stamp { sequence = sequence.max(serial.checked_add(1).ok_or_else(exhausted)?); }
-        if entry.file_type()?.is_file() { names.push(name); }
+        if entry.file_type()?.is_file() && open_report(directory, &name).is_ok() {
+            if date == stamp && let Some(next) = serial.checked_add(1) { sequence = sequence.max(next); }
+            names.push(name);
+        }
     }
     let name = loop {
         let name = if sequence == 0 { format!("clean-{stamp}.txt") } else { format!("clean-{stamp}_{sequence:010}.txt") };
@@ -114,6 +126,8 @@ fn save_report(directory: &fsx::PinnedDir, stamp: &str, bytes: &[u8]) -> io::Res
         }
     };
     names.sort_unstable();
-    for old in names.iter().rev().skip(KEEP - 1) { let _ = directory.remove_file(old.as_ref()); }
+    for old in names.iter().rev().skip(KEEP - 1) {
+        let _ = open_report(directory, old).and_then(fsx::remove_open_file);
+    }
     Ok(directory.path().join(name))
 }

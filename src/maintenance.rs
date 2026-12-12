@@ -3,7 +3,7 @@ use std::io;
 use crate::engine::regbackup::Hive;
 use crate::engine::registry::{self, RegIssue};
 use crate::engine::startup::{self, StartupEntry, StartupKind};
-use crate::engine::{data, history, tools};
+use crate::engine::{data, history};
 use crate::i18n;
 
 pub fn disk_locations() -> Vec<(String, std::path::PathBuf)> {
@@ -110,7 +110,7 @@ pub fn startup_style(e: &StartupEntry) -> (&'static str, &'static str, usize) {
 pub fn startup_needs_admin(entry: &StartupEntry, delete: bool) -> bool {
     match entry.kind {
         StartupKind::Service => true,
-        StartupKind::Task => false,
+        StartupKind::Task => delete && crate::engine::settings::backups_on(),
         StartupKind::Context => entry.hive == Hive::Machine || (!delete && !entry.value_name.is_empty()),
         _ => entry.hive == Hive::Machine,
     }
@@ -134,7 +134,6 @@ pub fn startup_visible(entry: &StartupEntry, show_system: bool) -> bool {
 pub fn remove_startup(entry: &StartupEntry) -> io::Result<Vec<StartupEntry>> {
     let backup = data::new_backup_dir()?;
     let result = startup::delete(entry, &backup);
-    tools::remove_empty_backup(&backup);
     drop(backup);
     result?;
     startup::invalidate_cache();
@@ -198,7 +197,7 @@ pub fn repair(old: &[RegIssue], chosen: &[RegIssue], before: impl FnOnce()) -> i
     before();
     let mut errors = Vec::new();
     let (fixed, issues) = registry::fix_and_rescan(old, chosen, &backup, &mut errors);
-    tools::remove_empty_backup(&backup);
+    drop(backup);
     let total = chosen.len();
     history::record("fix", fixed as u64, total as u64, 0);
     Ok(Repair { issues, fixed, total, errors })

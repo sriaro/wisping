@@ -323,6 +323,25 @@ pub fn now_local() -> Stamp {
     Stamp { year: t.wYear, month: t.wMonth, day: t.wDay, hour: t.wHour, minute: t.wMinute, second: t.wSecond }
 }
 
+fn valid_date(year: u16, month: u16, day: u16) -> bool {
+    let days = match month {
+        2 if year.is_multiple_of(400) || (year.is_multiple_of(4) && !year.is_multiple_of(100)) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return false,
+    };
+    year > 0 && day > 0 && day <= days
+}
+
+pub(super) fn valid_stamp(stamp: &str) -> bool {
+    if stamp.len() != 15 || !stamp.bytes().enumerate().all(|(i, b)| if i == 8 { b == b'-' } else { b.is_ascii_digit() }) {
+        return false;
+    }
+    let number = |start, end| stamp[start..end].parse::<u16>().unwrap_or(u16::MAX);
+    valid_date(number(0, 4), number(4, 6), number(6, 8)) && number(9, 11) < 24 && number(11, 13) < 60 && number(13, 15) < 60
+}
+
 pub fn stamp_name() -> String {
     let s = now_local();
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", s.year, s.month, s.day, s.hour, s.minute, s.second)

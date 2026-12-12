@@ -55,7 +55,13 @@ const OWN_KEYS: [&str; 26] = [
     "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Device Metadata",
 ];
 
-fn own_key(key: &str) -> bool {
+pub(super) fn own_key(key: &str) -> bool {
+    if !registry::target::valid_path(key) { return false; }
+    if let Some((hive, path)) = key.split_once('\\')
+        && hive.eq_ignore_ascii_case(Hive::User.long_name()) && super::tools::gamebar_name(path).is_some()
+    {
+        return true;
+    }
     let b = key.as_bytes();
     OWN_KEYS.iter().any(|&p| {
         let pb = p.as_bytes();
@@ -162,7 +168,9 @@ fn parse_value(name: &str, data: &str) -> Option<SavedValue> {
         } else {
             let kind = if tag.eq_ignore_ascii_case("hex") { 3 } else {
                 tag.get(..4).filter(|head| head.eq_ignore_ascii_case("hex("))?;
-                u32::from_str_radix(tag[4..].strip_suffix(')')?, 16).ok()?
+                let digits = tag[4..].strip_suffix(')')?;
+                if digits.len() > 8 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+                u32::from_str_radix(digits, 16).ok()?
             };
             let bytes = if body.is_empty() {
                 Vec::new()
@@ -183,7 +191,7 @@ fn parse_backup(bytes: &[u8]) -> Result<Vec<SavedKey>, &'static str> {
     const BAD_LINE: &str = "contains a line Wisping does not recognise";
     const BAD_DATA: &str = "contains registry data Wisping does not recognise";
 
-    let decoded = decode(bytes);
+    let decoded = super::tasks::decode_checked(bytes).ok_or(BAD_DATA)?;
     let text = decoded.trim_start_matches('\u{feff}');
     if !clean_chars(text) {
         return Err("contains control characters");
@@ -240,7 +248,14 @@ fn parse_backup(bytes: &[u8]) -> Result<Vec<SavedKey>, &'static str> {
     if keys.is_empty() {
         return Err("has no registry keys");
     }
-    if invalid_data { Err(BAD_DATA) } else { Ok(keys) }
+    if invalid_data { return Err(BAD_DATA); }
+    for key in &keys {
+        if !key.machine && let Some(name) = super::tools::gamebar_name(&key.path) {
+            let [value] = key.values.as_slice() else { return Err(BAD_DATA) };
+            if !value.name.eq_ignore_ascii_case(name) || value.kind != 4 || value.bytes.len() != 4 { return Err(BAD_DATA); }
+        }
+    }
+    Ok(keys)
 }
 
 fn rollback_values(opened: &[RegKey], priors: Vec<(usize, String, Option<RegValue>)>) -> bool {
@@ -304,8 +319,13 @@ pub struct DeleteReport {
     pub needs_admin: bool,
 }
 
-fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+fn backup_order(id: &str) -> Option<(&str, u8)> {
+    let (stamp, suffix) = id.split_at_checked(15)?;
+    if !super::sys::valid_stamp(stamp) { return None; }
+    if suffix.is_empty() { return Some((stamp, 0)); }
+    let digits = suffix.strip_prefix('-')?;
+    if digits.len() > 2 || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    Some((stamp, digits.parse().ok()?))
 }
 
 enum Saved {
@@ -319,30 +339,45 @@ fn saved_kind(file: &Path) -> Option<Saved> {
     for (prefix, hive) in [("startup-user-", Hive::User), ("startup-common-", Hive::Machine)] {
         if name.as_encoded_bytes().get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes())) {
             let leaf: Vec<_> = name.encode_wide().skip(prefix.len()).collect();
+            if leaf.is_empty() { return None; }
             return Some(Saved::Startup(hive, OsString::from_wide(&leaf)));
         }
     }
     let lower = name.to_str()?.to_ascii_lowercase();
     if lower.ends_with(".reg") {
         Some(Saved::Registry)
-    } else if lower.starts_with("task-") && lower.ends_with(".xml") {
+    } else if lower.starts_with("task-") && lower.ends_with(".xml") && lower.len() > "task-.xml".len() {
         Some(Saved::Task)
     } else {
         None
     }
 }
 
-fn is_sealed(file: &Path) -> bool {
-    read_backup(file).is_ok_and(|bytes| integrity::verify(file, &bytes).unwrap_or(false))
+fn managed_file(path: &Path) -> bool {
+    match saved_kind(path) {
+        Some(Saved::Registry) => path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+            s.len() >= 4 && (s.len() == 4 || !s.starts_with('0')) && s != "0000" && s.bytes().all(|b| b.is_ascii_digit())
+        }),
+        Some(_) => true,
+        None => false,
+    }
 }
 
-fn can_restore(file: &Path, elevated: bool, receipts: bool) -> bool {
+fn registry_access(keys: &[SavedKey], elevated: bool) -> io::Result<()> {
+    if !elevated && keys.iter().any(|key| key.machine) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "needs administrator rights"));
+    }
+    Ok(())
+}
+
+fn can_restore(file: &Path, elevated: bool, receipts: bool, registry_bytes: &mut u64) -> bool {
     match saved_kind(file) {
         Some(Saved::Registry) => {
             let Ok(bytes) = read_backup(file) else { return false };
+            let Ok(total) = registry_total(*registry_bytes, bytes.len() as u64) else { return false };
+            *registry_bytes = total;
             let Ok(keys) = parse_backup(&bytes) else { return false };
-            let needs_seal = elevated || keys.iter().any(|key| key.machine);
-            !needs_seal || (receipts && integrity::verify(file, &bytes).unwrap_or(false))
+            registry_access(&keys, elevated).is_ok() && (!elevated || (receipts && integrity::verify(file, &bytes).unwrap_or(false)))
         }
         Some(Saved::Startup(hive, _)) => {
             if matches!(hive, Hive::Machine) && !elevated { return false; }
@@ -350,17 +385,29 @@ fn can_restore(file: &Path, elevated: bool, receipts: bool) -> bool {
             fsx::ensure_default_stream(&held).is_ok()
                 && (!elevated || (receipts && read_held(&mut held).is_ok_and(|bytes| integrity::verify(file, &bytes).unwrap_or(false))))
         }
-        Some(Saved::Task) => elevated && receipts && is_sealed(file),
+        Some(Saved::Task) => elevated && receipts && file.to_str().is_some() && read_backup(file).is_ok_and(|bytes| {
+            super::tasks::task_path(&bytes).is_some() && integrity::verify(file, &bytes).unwrap_or(false)
+        }),
         None => false,
     }
 }
 
-fn backup_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
+#[derive(Clone, Copy, PartialEq)]
+enum Inventory {
+    List,
+    Delete,
+    Retain,
+}
+
+fn backup_files(dir: &Path, mode: Inventory) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if saved_kind(&path).is_some() || plain_file(&entry.metadata()?) { files.push(path); }
+        if mode == Inventory::Retain && (!managed_file(&path) || !plain_file(&entry.metadata()?)) {
+            return Ok(Vec::new());
+        }
+        if saved_kind(&path).is_some() { files.push(path); }
     }
     files.sort();
     Ok(files)
@@ -393,27 +440,32 @@ fn pretty_when(id: &str) -> String {
     }
 }
 
-fn ids_in(root: &Path) -> Vec<(String, Vec<PathBuf>)> {
-    if fsx::plain_dir(root) != Some(true) { return Vec::new(); }
-    let Ok(rd) = fs::read_dir(root) else { return Vec::new() };
-    let mut ids: Vec<String> = rd.flatten()
-        .filter(|e| e.metadata().is_ok_and(|m| m.is_dir() && !fsx::attrs_reparse(m.file_attributes())))
-        .filter_map(|e| { let id = e.file_name().to_string_lossy().to_string(); valid_id(&id).then_some(id) })
-        .collect();
-    ids.sort_by(|a, b| b.cmp(a));
-    ids.into_iter().filter_map(|id| {
-        let files = backup_files(&root.join(&id)).ok()?;
-        (!files.is_empty()).then_some((id, files))
-    }).collect()
+fn ids_in(root: &Path, mode: Inventory) -> io::Result<Vec<(String, Vec<PathBuf>)>> {
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let Ok(id) = entry.file_name().into_string() else { continue };
+        if backup_order(&id).is_none() { continue; }
+        let meta = entry.metadata()?;
+        if !meta.is_dir() || fsx::attrs_reparse(meta.file_attributes()) { continue; }
+        match backup_files(&entry.path(), mode) {
+            Ok(files) if !files.is_empty() => ids.push((id, files)),
+            Err(error) if mode != Inventory::List => return Err(error),
+            _ => {}
+        }
+    }
+    ids.sort_unstable_by(|(a, _), (b, _)| backup_order(b).cmp(&backup_order(a)));
+    Ok(ids)
 }
 
 pub fn list() -> Vec<Backup> {
-    let elevated = super::sys::elevation().unwrap_or(true);
+    let Ok(root) = fsx::PinnedDir::open(&data::backup_root()) else { return Vec::new() };
+    let elevated = super::sys::elevation();
     let receipts = integrity::has_records().unwrap_or(false);
-    ids_in(&data::backup_root()).into_iter().map(|(id, files)| {
+    ids_in(root.path(), Inventory::List).unwrap_or_default().into_iter().map(|(id, files)| {
         let keys = files.iter().take(3).filter_map(|f| label_of(f)).collect();
-        let mut recognized = files.iter().filter(|file| saved_kind(file).is_some()).peekable();
-        let restorable = recognized.peek().is_some() && recognized.all(|file| can_restore(file, elevated, receipts));
+        let mut registry_bytes = 0;
+        let restorable = elevated.as_ref().is_ok_and(|&admin| files.iter().all(|file| can_restore(file, admin, receipts, &mut registry_bytes)));
         Backup { when: pretty_when(&id), restorable, id, files: files.len(), keys }
     }).collect()
 }
@@ -451,14 +503,14 @@ pub struct BackupTarget {
 
 impl BackupTarget {
     pub fn prepare(root: &Path, id: String, for_delete: bool) -> io::Result<Self> {
-        if !valid_id(&id) {
+        if backup_order(&id).is_none() {
             return Err(io::Error::other("refused"));
         }
         let root = fsx::PinnedDir::open(root)?;
         let dir = if for_delete { root.deletable_child(id.as_ref()) } else { root.child(id.as_ref(), false) };
         let dir = dir.map_err(|error| if error.kind() == io::ErrorKind::NotFound { io::Error::other("gone") } else { error })?;
         let files = if for_delete { None } else {
-            Some(backup_files(dir.path())?.into_iter().filter_map(|path| {
+            Some(backup_files(dir.path(), Inventory::List)?.into_iter().filter_map(|path| {
                 let name = path.file_name()?.to_os_string();
                 let kind = saved_kind(&path)?;
                 let handle = dir.read_file(&name);
@@ -522,7 +574,7 @@ fn prepare_copies(pinned: &fsx::PinnedDir, id: &str, elevated: bool, copies: Vec
             };
             let action = match kind {
                 Saved::Task => {
-                    let task = bytes.as_deref().and_then(|bytes| super::tasks::task_path(&decode(bytes)))
+                    let task = bytes.as_deref().and_then(super::tasks::task_path)
                         .ok_or_else(|| refusal(NO_TASK))?;
                     super::tasks::check_restore(&file, &task)?;
                     PreparedAction::Task { file, task, held }
@@ -552,6 +604,7 @@ fn prepare_copies(pinned: &fsx::PinnedDir, id: &str, elevated: bool, copies: Vec
 }
 
 fn restore_pinned(pinned: &fsx::PinnedDir, id: &str, files: Vec<RestoreFile>) -> io::Result<RestoreReport> {
+    if files.is_empty() { return Err(io::Error::other("gone")); }
     let elevated = super::sys::elevation()?;
     let mut imports = Vec::new();
     let mut raw_copies = Vec::new();
@@ -567,19 +620,19 @@ fn restore_pinned(pinned: &fsx::PinnedDir, id: &str, files: Vec<RestoreFile>) ->
             return Err(refusal("is too large"));
         }
         let bytes = read_held(&mut held).map_err(refusal)?;
-        registry_bytes = registry_bytes.saturating_add(bytes.len() as u64);
-        if registry_bytes > MAX_RESTORE {
-            return Err(io::Error::other("toobig"));
-        }
+        registry_bytes = registry_total(registry_bytes, bytes.len() as u64)?;
         let checked = parse_backup(&bytes).and_then(|keys| {
-            if (elevated || keys.iter().any(|key| key.machine)) && !integrity::verify(&file, &bytes).unwrap_or(false) {
+            if elevated && !integrity::verify(&file, &bytes).unwrap_or(false) {
                 return Err(UNSEALED);
             }
             Ok(keys)
         });
         let label = source.name.to_string_lossy().into_owned();
         match checked {
-            Ok(keys) => imports.push((label, keys)),
+            Ok(keys) => {
+                registry_access(&keys, elevated)?;
+                imports.push((label, keys));
+            }
             Err(why) => {
                 data::log(&format!("restore {} refused: {} {}", id, label, why));
                 return Err(refusal(why));
@@ -604,6 +657,13 @@ fn restore_pinned(pinned: &fsx::PinnedDir, id: &str, files: Vec<RestoreFile>) ->
 const UNSEALED: &str = "has changed or has no trusted integrity record; privileged restore requires a backup created by Wisping as administrator";
 const NO_TASK: &str = "does not name a scheduled task Wisping can restore";
 const MAX_RESTORE: u64 = 128 * 1024 * 1024;
+
+pub(super) fn registry_total(used: u64, next: u64) -> io::Result<u64> {
+    if next > MAX_FILE { return Err(io::Error::other("backup is too large")); }
+    let total = used.saturating_add(next);
+    if total > MAX_RESTORE { return Err(io::Error::other("toobig")); }
+    Ok(total)
+}
 
 fn refusal(why: &str) -> io::Error {
     io::Error::other(match why {
@@ -643,6 +703,7 @@ fn open_for_removal(
     dir: &fsx::PinnedDir, name: &std::ffi::OsStr, check_receipts: bool, collect_receipts: bool,
 ) -> io::Result<(fs::File, Option<String>)> {
     let path = dir.path().join(name);
+    if !managed_file(&path) { return Err(io::Error::other("undeletable")); }
     let kind = (check_receipts || collect_receipts).then(|| saved_kind(&path)).flatten();
     let verify = match &kind {
         Some(Saved::Registry) => true,
@@ -650,6 +711,7 @@ fn open_for_removal(
         None => false,
     };
     let mut file = dir.open_removable_file(name, verify)?;
+    fsx::ensure_default_stream(&file)?;
     let mut receipt = None;
     if let Some(kind) = kind && (matches!(kind, Saved::Registry) || file.metadata()?.len() <= MAX_FILE) {
         if !verify {
@@ -675,6 +737,7 @@ fn open_for_removal(
 }
 
 fn remove_one(dir: fsx::PinnedDir, check_receipts: bool, collect_receipts: bool) -> io::Result<()> {
+    dir.check_streams()?;
     let mut receipts = Vec::new();
     let targets = fs::read_dir(dir.path())?.map(|entry| {
         let name = entry?.file_name();
@@ -729,7 +792,7 @@ pub struct DeleteBatch {
 impl DeleteBatch {
     pub fn prepare(path: PathBuf) -> io::Result<Self> {
         let targets = match fsx::PinnedDir::open(&path) {
-            Ok(root) => ids_in(root.path()).into_iter().map(|(id, _)| {
+            Ok(root) => ids_in(root.path(), Inventory::Delete)?.into_iter().map(|(id, _)| {
                 let dir = root.deletable_child(id.as_ref());
                 (id, dir)
             }).collect(),
@@ -761,13 +824,21 @@ impl DeleteBatch {
     }
 }
 
-pub(super) fn discard(root: &Path, id: &str) -> io::Result<()> {
-    let dir = fsx::PinnedDir::open(root)?.deletable_child(id.as_ref())?;
-    delete_pinned(dir, id)
+const KEEP: usize = 100;
+
+fn expired(ids: &[(String, Vec<PathBuf>)], current: &str) -> Vec<String> {
+    if ids.len() <= KEEP || !ids.iter().any(|(id, _)| id == current) { return Vec::new(); }
+    ids.iter().filter(|(id, _)| id != current).skip(KEEP - 1).map(|(id, _)| id.clone()).collect()
 }
 
-pub(super) fn prune(root: &fsx::PinnedDir, keep: usize) -> usize {
-    ids_in(root.path()).into_iter().skip(keep)
-        .filter(|(id, _)| root.deletable_child(id.as_ref()).and_then(|dir| delete_pinned(dir, id)).is_ok())
-        .count()
+pub(super) fn finish(guard: &fsx::DirectoryCleanup, discard: bool) -> io::Result<()> {
+    let (root, dir) = guard.reopen()?;
+    let id = dir.path().file_name().and_then(|s| s.to_str()).ok_or_else(|| io::Error::other("refused"))?.to_owned();
+    if backup_order(&id).is_none() { return Err(io::Error::other("refused")); }
+    if fs::read_dir(dir.path())?.next().is_none() { return dir.remove(); }
+    if discard { return delete_pinned(dir, &id); }
+    for old in expired(&ids_in(root.path(), Inventory::Retain)?, &id) {
+        let _ = root.deletable_child(old.as_ref()).and_then(|child| delete_pinned(child, &old));
+    }
+    Ok(())
 }

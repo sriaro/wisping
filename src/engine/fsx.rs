@@ -538,12 +538,24 @@ pub(super) struct DirectoryCleanup {
 }
 
 impl DirectoryCleanup {
-    pub(super) fn remove(self) -> io::Result<()> {
+    pub(super) fn path(&self) -> &Path { &self.path }
+
+    pub(super) fn pin(&self) -> io::Result<PinnedDir> {
+        let dir = PinnedDir::open(&self.path)?;
+        if file_identity(dir.handle())? != file_identity(&self.original)? { return Err(refused_path()); }
+        Ok(dir)
+    }
+
+    pub(super) fn reopen(&self) -> io::Result<(PinnedDir, PinnedDir)> {
         let parent = PinnedDir::open(self.path.parent().ok_or_else(refused_path)?)?;
         let dir = parent.deletable_child(self.path.file_name().ok_or_else(refused_path)?)?;
         if file_identity(dir.handle())? != file_identity(&self.original)? { return Err(refused_path()); }
         ensure_default_stream(dir.handle())?;
-        dir.remove()
+        Ok((parent, dir))
+    }
+
+    pub(super) fn remove(self) -> io::Result<()> {
+        self.reopen()?.1.remove()
     }
 }
 
@@ -731,8 +743,12 @@ impl PinnedDir {
         self.clone().descend(name, true, READ_ATTRIBUTES, Some(created))?.into_private()
     }
 
+    pub(super) fn check_streams(&self) -> io::Result<()> {
+        ensure_default_stream(self.handle())
+    }
+
     pub(super) fn migration_directory(&self) -> io::Result<DirectoryCleanup> {
-        ensure_default_stream(self.handle())?;
+        self.check_streams()?;
         self.cleanup_guard()
     }
 
@@ -891,13 +907,6 @@ impl PinnedDir {
         Ok(true)
     }
 
-    pub fn create_file(&self, name: &OsStr) -> io::Result<File> {
-        child_name(name)?;
-        let file = open_opts(GENERIC_WRITE.0, 0, false).create_new(true).open(self.path.join(name))?;
-        self.plain_child(&file)?;
-        Ok(file)
-    }
-
     fn update_file(&self, name: &OsStr, durable: bool, update: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
         static WRITERS: Mutex<()> = Mutex::new(());
         let _writer = WRITERS.locked();
@@ -927,7 +936,9 @@ impl PinnedDir {
     }
 
     pub(super) fn replace_file(mut self, name: &OsStr, contents: &[u8]) -> io::Result<()> {
-        self.has_plain_entry(name)?;
+        if self.has_plain_entry(name)? {
+            ensure_default_stream(&self.read_file(name)?)?;
+        }
         let directory = open_opts(READ_ATTRIBUTES | LIST_DIRECTORY, SHARE_READ | SHARE_WRITE, true).open(&self.path)?;
         if file_identity(&directory)? != file_identity(self.handle())? {
             return Err(refused_path());
@@ -935,19 +946,18 @@ impl PinnedDir {
         *self.pins.last_mut().unwrap() = Arc::new(directory);
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let staging = format!(".wisping-replace-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let mut file = self.create_file(staging.as_ref())?;
-        let written = file.write_all(contents).and_then(|()| file.sync_all());
-        drop(file);
-        let result = written.and_then(|()| {
+        let destination = copy_path(&self, name)?;
+        let mut copy = self.pending_file(staging.as_ref(), |file| {
+            file.write_all(contents)?;
+            file.sync_all()?;
+            file.seek(SeekFrom::Start(0))?;
             let mut confirmed = Vec::new();
-            self.read_file(staging.as_ref())?.take((contents.len() as u64).saturating_add(1)).read_to_end(&mut confirmed)?;
+            file.take((contents.len() as u64).saturating_add(1)).read_to_end(&mut confirmed)?;
             if confirmed != contents { return Err(io::Error::other("replacement file failed verification")); }
-            fs::rename(self.path.join(&staging), self.path.join(name))
-        });
-        if result.is_err() {
-            let _ = self.remove_file(staging.as_ref());
-        }
-        result
+            rename_open(file, &destination)
+        })?;
+        copy.commit();
+        Ok(())
     }
 
     pub fn append_lines(&self, name: &OsStr, line: &str, keep: usize) -> io::Result<()> {
@@ -990,9 +1000,16 @@ impl PinnedDir {
         Ok(())
     }
 
-    fn pending_file(&self, name: &OsStr, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<PendingCopy> {
+    pub(super) fn probe_write(&self, name: &OsStr) -> io::Result<()> {
+        let mut probe = self.pending_file(name, |_| Ok(()))?;
+        probe.discard()?;
+        probe.commit();
+        Ok(())
+    }
+
+    pub(super) fn pending_file(&self, name: &OsStr, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<PendingCopy> {
         child_name(name)?;
-        let file = open_opts(GENERIC_WRITE.0 | DELETE, 0, false).create_new(true).open(self.path.join(name))?;
+        let file = open_opts(GENERIC_READ.0 | GENERIC_WRITE.0 | DELETE, 0, false).create_new(true).open(self.path.join(name))?;
         let mut copy = PendingCopy { file, remove_on_drop: true };
         if let Err(error) = self.plain_child(&copy.file).and_then(|()| write(&mut copy.file)) {
             return Err(rollback_copies([copy], error));
@@ -1025,6 +1042,7 @@ impl PinnedDir {
             return Err(io::Error::other("readonly"));
         }
         let retained = open_opts(GENERIC_READ.0 | GENERIC_WRITE.0, SHARE_READ | 2, false).create_new(true).open(target.path.join(kept))?;
+        let identity_pin = reopen(&retained, 0, SHARE_ALL)?;
         let outcome = (|| -> io::Result<File> {
             target.plain_child(&retained)?;
             let mut state = CopyState {
@@ -1043,7 +1061,6 @@ impl PinnedDir {
             copied?;
             if !state.verified { return Err(refused_path()); }
             retained.sync_all()?;
-            let identity_pin = reopen(&retained, 0, SHARE_ALL)?;
             drop(retained);
             let mut backup = reopen(&identity_pin, GENERIC_READ.0, SHARE_READ)?;
             target.plain_child(&backup)?;
@@ -1063,7 +1080,12 @@ impl PinnedDir {
         match outcome {
             Ok(deletion) => remove_open_file(deletion),
             Err(error) => {
-                let _ = target.remove_file(kept);
+                if let Ok(file) = target.open_removable_file(kept, false)
+                    && file_identity(&file).is_ok_and(|id| file_identity(&identity_pin).is_ok_and(|original| id == original))
+                    && ensure_default_stream(&file).is_ok()
+                {
+                    let _ = remove_open_file(file);
+                }
                 Err(error)
             }
         }
@@ -1169,6 +1191,27 @@ pub(in crate::engine) fn same_contents(source: &mut File, backup: &mut File) -> 
         backup.read_exact(&mut right[..count])?;
         if left[..count] != right[..count] { return Ok(false); }
     }
+}
+
+fn rename_open(file: &File, destination: &[u16]) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FileRenameInfo};
+    const OFFSET: usize = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    const {
+        assert!(align_of::<usize>() >= align_of::<FILE_RENAME_INFO>());
+        assert!(size_of::<FILE_RENAME_INFO>() >= OFFSET + size_of::<u16>());
+    }
+    let name = destination.strip_suffix(&[0]).ok_or_else(refused_path)?;
+    let name_bytes = u32::try_from(std::mem::size_of_val(name)).map_err(|_| refused_path())?;
+    let size = name_bytes.checked_add(size_of::<FILE_RENAME_INFO>() as u32).ok_or_else(refused_path)?;
+    let mut buffer = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe {
+        (*info).Anonymous.ReplaceIfExists = true;
+        (*info).FileNameLength = name_bytes;
+        let target = info.cast::<u8>().add(OFFSET).cast::<u16>();
+        std::ptr::copy_nonoverlapping(destination.as_ptr(), target, destination.len());
+        SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileRenameInfo, info.cast(), size)
+    }.map_err(windows_error)
 }
 
 fn copy_path(directory: &PinnedDir, name: &OsStr) -> io::Result<Vec<u16>> {

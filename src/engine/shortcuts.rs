@@ -30,6 +30,7 @@ struct Link {
     relative: Option<String>,
     relative_unicode: bool,
     darwin: bool,
+    uncertain: bool,
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<usize> {
@@ -40,15 +41,12 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(*b.get(at..)?.first_chunk()?))
 }
 
-fn until_nul(bytes: &[u8]) -> &[u8] {
-    &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())]
+fn until_nul(bytes: &[u8]) -> Option<&[u8]> {
+    Some(&bytes[..bytes.iter().position(|&b| b == 0)?])
 }
 
 fn narrow(bytes: &[u8]) -> Option<String> {
-    let bytes = until_nul(bytes);
-    if bytes.is_empty() {
-        return None;
-    }
+    if bytes.contains(&0) { return None; }
     if bytes.is_ascii() {
         return String::from_utf8(bytes.to_vec()).ok();
     }
@@ -59,32 +57,40 @@ fn narrow(bytes: &[u8]) -> Option<String> {
     }
     let mut wide = vec![0u16; need as usize];
     let got = unsafe { MultiByteToWideChar(CP_ACP, flags, bytes, Some(&mut wide)) };
-    (got > 0).then(|| String::from_utf16_lossy(&wide[..got as usize]))
+    if got != need { return None; }
+    String::from_utf16(&wide).ok()
 }
 
 fn wide(bytes: &[u8]) -> Option<String> {
-    let s = super::regbackup::raw_string(bytes);
-    (!s.is_empty()).then_some(s)
+    let (pairs, tail) = bytes.as_chunks::<2>();
+    if !tail.is_empty() || pairs.contains(&[0, 0]) { return None; }
+    let units: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+    String::from_utf16(&units).ok()
+}
+
+fn wide_nul(bytes: &[u8]) -> Option<String> {
+    let end = bytes.as_chunks::<2>().0.iter().position(|pair| *pair == [0, 0])?;
+    wide(&bytes[..end * 2])
 }
 
 fn info_path(info: &[u8]) -> Option<(String, bool)> {
     let head = u32_at(info, 4)? as usize;
-    if u32_at(info, 8)? & LOCAL_PATH == 0 {
+    if (head != 0x1c && head < 0x24) || head > info.len() || u32_at(info, 8)? != LOCAL_PATH {
         return None;
     }
     let field = |n: usize| {
         let off = u32_at(info, n)? as usize;
         (off >= head && off < info.len()).then(|| &info[off..])
     };
-    if head >= 0x24
-        && let Some(base) = field(28).and_then(wide)
-    {
-        return Some((base + &field(32).and_then(wide).unwrap_or_default(), true));
+    if head >= 0x24 && (u32_at(info, 28)? != 0 || u32_at(info, 32)? != 0) {
+        let base = wide_nul(field(28)?)?;
+        let suffix = wide_nul(field(32)?)?;
+        return (!base.is_empty()).then(|| (base + &suffix, true));
     }
-    let base = field(16)?;
-    let suffix = field(24)?;
-    let exact = until_nul(base).is_ascii() && until_nul(suffix).is_ascii();
-    Some((narrow(base)? + &narrow(suffix).unwrap_or_default(), exact))
+    let base = until_nul(field(16)?)?;
+    let suffix = until_nul(field(24)?)?;
+    if base.is_empty() { return None; }
+    Some((narrow(base)? + &narrow(suffix)?, base.is_ascii() && suffix.is_ascii()))
 }
 
 fn parse(data: &[u8]) -> Option<Link> {
@@ -96,11 +102,12 @@ fn parse(data: &[u8]) -> Option<Link> {
     if flags & HAS_ID_LIST != 0 {
         at = at.checked_add(2)?.checked_add(u16_at(data, at)?)?;
     }
-    let mut link = Link { env: None, info: None, relative: None, relative_unicode: false, darwin: false };
+    let mut link = Link { env: None, info: None, relative: None, relative_unicode: false, darwin: false, uncertain: false };
     if flags & HAS_LINK_INFO != 0 {
         let size = u32_at(data, at)? as usize;
         let end = at.checked_add(size)?;
         link.info = info_path(data.get(at..end)?);
+        link.uncertain |= link.info.as_ref().is_none_or(|(_, exact)| !exact);
         at = end;
     }
     let unicode = flags & IS_UNICODE != 0;
@@ -114,20 +121,31 @@ fn parse(data: &[u8]) -> Option<Link> {
         let end = start.checked_add(count)?;
         let bytes = data.get(start..end)?;
         if bit == HAS_RELATIVE_PATH {
-            link.relative = if unicode { wide(bytes) } else { narrow(bytes) };
+            link.relative = Some(if unicode { wide(bytes)? } else { narrow(bytes)? });
+            link.uncertain |= count == 0 || (!unicode && !bytes.is_ascii());
         }
         at = end;
     }
     let mut extra = data.get(at..)?;
     while !extra.is_empty() {
         let size = u32_at(extra, 0)? as usize;
-        if size < 4 { break; }
+        if size < 4 {
+            link.uncertain |= extra[4..].iter().any(|&byte| byte != 0);
+            break;
+        }
         let (block, rest) = extra.split_at_checked(size)?;
         let sig = u32_at(block, 4)?;
         if sig == DARWIN_BLOCK { link.darwin = true; }
         if sig == ENV_BLOCK {
-            if size != ENV_BLOCK_SIZE { return None; }
-            link.env = wide(&block[268..788]).or_else(|| narrow(&block[8..268]));
+            if size != ENV_BLOCK_SIZE || link.env.is_some() { return None; }
+            let mut env = wide_nul(&block[268..788])?;
+            if env.is_empty() {
+                let raw = until_nul(&block[8..268])?;
+                link.uncertain |= !raw.is_ascii();
+                env = narrow(raw)?;
+            }
+            if env.is_empty() { return None; }
+            link.env = Some(env);
         }
         extra = rest;
     }
@@ -156,23 +174,27 @@ fn missing(target: &Path) -> bool {
     matches!(fs::symlink_metadata(target), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
-fn link_targets(link: Link, dir: &Path) -> Vec<(PathBuf, bool)> {
+fn link_targets(link: Link, dir: &Path) -> (Vec<(PathBuf, bool)>, bool) {
     let mut out = Vec::new();
+    let mut certain = !link.uncertain;
     if let Some(env) = link.env {
         let full = fsx::expand_env(&env);
-        if !full.contains('%') {
+        if full.is_empty() || full.contains('%') {
+            certain = false;
+        } else {
             out.push((PathBuf::from(full), true));
         }
     }
     if let Some((path, exact)) = link.info {
         out.push((PathBuf::from(path), exact));
     }
-    if let Some(rel) = link.relative
-        && let Some(full) = fsx::absolute(&dir.join(rel))
-    {
-        out.push((full, link.relative_unicode));
+    if let Some(rel) = link.relative {
+        match fsx::absolute(&dir.join(rel)) {
+            Some(full) => out.push((full, link.relative_unicode)),
+            None => certain = false,
+        }
     }
-    out
+    (out, certain)
 }
 
 fn read_link_bytes(file: &fs::File) -> Option<Vec<u8>> {
@@ -191,7 +213,7 @@ pub fn file_targets(link: &Path) -> Vec<PathBuf> {
     let Some(dir) = link.parent() else { return Vec::new() };
     let Some(data) = fsx::open_plain(link).ok().and_then(|file| read_link_bytes(&file)) else { return Vec::new() };
     let Some(link) = parse(&data) else { return Vec::new() };
-    link_targets(link, dir).into_iter().map(|(path, _)| path).collect()
+    link_targets(link, dir).0.into_iter().map(|(path, _)| path).collect()
 }
 
 pub fn broken(link: &Path) -> bool {
@@ -208,6 +230,6 @@ pub(super) fn broken_open(link: &Path, file: &fs::File) -> bool {
     if parsed.darwin {
         return false;
     }
-    let found = link_targets(parsed, dir);
-    found.iter().any(|(_, exact)| *exact) && found.iter().all(|(p, _)| missing(p))
+    let (found, certain) = link_targets(parsed, dir);
+    certain && found.iter().any(|(_, exact)| *exact) && found.iter().all(|(p, _)| missing(p))
 }

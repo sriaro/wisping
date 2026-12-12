@@ -1,5 +1,5 @@
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -26,12 +26,23 @@ fn bad_task() -> io::Error {
 }
 
 pub fn decode(bytes: &[u8]) -> String {
+    decode_text(bytes, false).unwrap_or_default()
+}
+
+pub(super) fn decode_checked(bytes: &[u8]) -> Option<String> {
+    decode_text(bytes, true)
+}
+
+fn decode_text(bytes: &[u8], strict: bool) -> Option<String> {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         let to_u16 = if bytes[0] == 0xFF { u16::from_le_bytes } else { u16::from_be_bytes };
-        let units: Vec<u16> = bytes[2..].as_chunks::<2>().0.iter().copied().map(to_u16).collect();
-        return String::from_utf16_lossy(&units);
+        let (pairs, tail) = bytes[2..].as_chunks::<2>();
+        if strict && !tail.is_empty() { return None; }
+        let units: Vec<u16> = pairs.iter().copied().map(to_u16).collect();
+        return if strict { String::from_utf16(&units).ok() } else { Some(String::from_utf16_lossy(&units)) };
     }
-    String::from_utf8_lossy(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)).into_owned()
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if strict { std::str::from_utf8(bytes).ok().map(str::to_owned) } else { Some(String::from_utf8_lossy(bytes).into_owned()) }
 }
 
 fn unescape(text: &str) -> String {
@@ -162,17 +173,15 @@ pub fn list() -> Vec<StartupEntry> {
 }
 
 fn valid_path(p: &str) -> bool {
-    p.starts_with('\\')
-        && p.len() >= 2
-        && !p.ends_with('\\')
-        && !p.contains("\\\\")
-        && !p.contains("..")
-        && !p.contains(['"', '/', ':'])
-        && !p.chars().any(char::is_control)
+    p.strip_prefix('\\').is_some_and(|tail| tail.split('\\').all(|part| {
+        !part.is_empty() && !part.ends_with(['.', ' ']) && !part.contains(['"', '/', ':', '*', '?', '<', '>', '|'])
+    })) && !p.chars().any(char::is_control)
 }
 
-pub fn task_path(xml: &str) -> Option<String> {
-    let path = block(xml, "RegistrationInfo").and_then(|r| text(r, "URI"))?;
+pub(super) fn task_path(bytes: &[u8]) -> Option<String> {
+    let xml = decode_checked(bytes)?;
+    if xml.contains('\0') { return None; }
+    let path = block(&xml, "RegistrationInfo").and_then(|r| text(r, "URI"))?;
     (valid_path(&path) && !is_system_path(&path)).then_some(path)
 }
 
@@ -183,7 +192,8 @@ fn valid_task(e: &StartupEntry) -> io::Result<PathBuf> {
     }
     let file = tasks_root().join(p.trim_start_matches('\\'));
     let expected = e.file_path.as_ref().ok_or_else(bad_task)?;
-    if fsx::norm_key(&file) != fsx::norm_key(expected) || fsx::plain_file(&file) != Some(true) {
+    let actual = fsx::norm_key(&file).ok_or_else(bad_task)?;
+    if expected.to_str().is_none() || actual != fsx::norm_key(expected).ok_or_else(bad_task)? || fsx::plain_file(&file) != Some(true) {
         return Err(bad_task());
     }
     Ok(file)
@@ -231,24 +241,27 @@ fn read_pinned(dir: &fsx::PinnedDir, name: &OsStr) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn backup(file: &Path, backup_dir: &Path, name: &OsStr) -> io::Result<(fsx::PinnedDir, File)> {
+fn backup(file: &Path, task: &str, backup_dir: &data::BackupDir, name: &OsStr) -> io::Result<(fsx::PinnedDir, fsx::PendingCopy)> {
+    let elevated = sys::elevation()?;
+    if backup_dir.retained() && !elevated {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "needs administrator rights"));
+    }
     let bytes = read_task(file)?;
     let target = fsx::PinnedDir::open(backup_dir)?;
-    let mut copy = target.create_file(name)?;
-    let written = copy.write_all(&bytes).and_then(|_| copy.sync_all()).and_then(|_| {
+    let path = target.path().join(name);
+    if backup_dir.retained() && (path.to_str().is_none() || !task_path(&bytes).is_some_and(|uri| registry::target::same(&uri, task))) {
+        return Err(bad_task());
+    }
+    let mut copy = target.pending_file(name, |copy| {
+        copy.write_all(&bytes)?;
+        copy.sync_all()?;
         if copy.metadata()?.len() != bytes.len() as u64 {
             return Err(io::Error::other("backup copy failed"));
         }
-        if sys::elevation()? {
-            super::regbackup::integrity::record(&target.path().join(name), &bytes)?;
-        }
+        if elevated { super::regbackup::integrity::record(&path, &bytes)?; }
         Ok(())
-    });
-    if let Err(err) = written {
-        drop(copy);
-        let _ = target.remove_file(name);
-        return Err(err);
-    }
+    })?;
+    copy.commit();
     Ok((target, copy))
 }
 
@@ -273,10 +286,10 @@ pub fn restore(xml: &Path, task: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn delete(e: &StartupEntry, backup_dir: &Path) -> io::Result<()> {
+pub fn delete(e: &StartupEntry, backup_dir: &data::BackupDir) -> io::Result<()> {
     let file = valid_task(e)?;
     let name = format!("task-{}.xml", e.value_name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_"));
-    let _held = backup(&file, backup_dir, name.as_ref())?;
+    let _held = backup(&file, &e.key_path, backup_dir, name.as_ref())?;
     schtasks(&["/Delete", "/TN", &e.key_path, "/F"])?;
     data::log(&format!("task deleted {}", e.key_path));
     Ok(())

@@ -109,11 +109,16 @@ fn notification(bytes: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
 
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
 
+struct Change {
+    path: Vec<u16>,
+    structural: bool,
+}
+
 #[derive(Default)]
 struct WatchState {
     overflow: bool,
     bytes: usize,
-    events: Vec<Vec<u16>>,
+    events: Vec<Change>,
 }
 
 impl WatchState {
@@ -135,7 +140,9 @@ impl WatchState {
                 return;
             };
             let units: Vec<_> = name.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
-            self.events.push(fold_utf16(&units));
+            let action = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let structural = action != windows::Win32::Storage::FileSystem::FILE_ACTION_MODIFIED.0;
+            self.events.push(Change { path: fold_utf16(&units), structural });
             let Some(next) = rest else { return };
             bytes = next;
         }
@@ -205,7 +212,7 @@ impl Watcher {
         Ok(watcher)
     }
 
-    fn drain(&self) -> Option<Vec<Vec<u16>>> {
+    fn drain(&self) -> Option<Vec<Change>> {
         let mut state = self.state.locked();
         state.bytes = 0;
         (!state.overflow).then(|| core::mem::take(&mut state.events))
@@ -434,6 +441,10 @@ impl SlabCache {
             self.force_full = true;
             return Ok(None);
         };
+        if progress.cancel.load(Ordering::Relaxed) {
+            self.force_full = !evs.is_empty();
+            return Ok(None);
+        }
         if evs.is_empty() && let Some((cached_limit, ref snap)) = self.last_snap {
             if snap.tree.incomplete { progress.incomplete.store(true, Ordering::Relaxed); }
             progress.files.store(u64::from(snap.tree.nodes[0].files), Ordering::Relaxed);
@@ -446,8 +457,11 @@ impl SlabCache {
             return Ok(Some(next));
         }
         let mut dirty: HashSet<Vec<u16>> = HashSet::new();
-        for norm in evs {
-            if self.by_rel.contains_key(&norm) { dirty.insert(norm.clone()); }
+        let mut replaced = HashSet::new();
+        for Change { path: norm, structural } in evs {
+            if let Some(&id) = self.by_rel.get(&norm) {
+                if structural { replaced.insert(id); } else { dirty.insert(norm.clone()); }
+            }
             let mut cur: &[u16] = &norm;
             while let Some(par) = rel_parent(cur) {
                 if self.by_rel.contains_key(par) || par.is_empty() { dirty.insert(par.to_vec()); break; }
@@ -480,12 +494,14 @@ impl SlabCache {
                 }
                 Err(_) => { self.slots[sid as usize].incomplete = true; continue; }
             };
-            let existing_subs: HashMap<OsString, u32> = self.slots[sid as usize].subdirs.iter()
+            let mut existing_subs: HashMap<OsString, u32> = self.slots[sid as usize].subdirs.iter()
                 .filter(|&&cid| self.slots[cid as usize].alive).map(|&cid| (self.slots[cid as usize].name.clone(), cid)).collect();
             let new_set: HashSet<&OsStr> = listed.dirs.iter().map(|s| s.as_os_str()).collect();
-            for (ename, &cid) in &existing_subs {
-                if !new_set.contains(ename.as_os_str()) { self.mark_dead_subtree(cid, &mut affected_ids); }
-            }
+            existing_subs.retain(|name, &mut cid| {
+                let reuse = new_set.contains(name.as_os_str()) && !replaced.contains(&cid);
+                if !reuse { self.mark_dead_subtree(cid, &mut affected_ids); }
+                reuse
+            });
             let mut new_children = Vec::with_capacity(listed.dirs.len());
             for sname in listed.dirs {
                 let cid = if let Some(&cid) = existing_subs.get(&sname) { cid }
@@ -510,6 +526,7 @@ impl SlabCache {
         }
         if !affected_ids.is_empty() {
             for sid in 0..self.slots.len() {
+                if progress.cancel.load(Ordering::Relaxed) { self.force_full = true; return Ok(None); }
                 if self.slots[sid].alive && self.slots[sid].big.iter().any(|f| f.identity.is_some_and(|id| affected_ids.contains(&id)))
                     && visited.insert(self.slots[sid].rel_key.clone())
                 {
@@ -527,21 +544,30 @@ impl SlabCache {
                 }
             }
         }
-        for (id, sz) in check_partners {
-            let mut seen = 0usize;
+        if !check_partners.is_empty() {
+            let mut seen = HashSet::new();
             for slot in &self.slots {
-                if slot.alive { seen += slot.big.iter().filter(|f| f.identity == Some(id)).count(); }
-                if seen >= 2 { break; }
+                if progress.cancel.load(Ordering::Relaxed) { self.force_full = true; return Ok(None); }
+                if !slot.alive { continue; }
+                for id in slot.big.iter().filter_map(|file| file.identity) {
+                    if check_partners.contains_key(&id) && !seen.insert(id) { check_partners.remove(&id); }
+                }
+                if check_partners.is_empty() { break; }
             }
-            if seen < 2 {
-                for sid in 0..self.slots.len() {
-                    if !self.slots[sid].alive || !self.slots[sid].big.iter().any(|f| f.size == sz && f.identity.is_none()) { continue; }
-                    let abs = self.slot_abs_path(sid as u32);
-                    for f in &mut self.slots[sid].big {
-                        if f.size == sz && f.identity.is_none() {
-                            let (measured, ident) = large_file_info(&abs.join(&f.name), f.size, 0);
-                            if ident == Some(id) { f.size = measured; f.identity = ident; }
-                        }
+        }
+        if !check_partners.is_empty() {
+            let sizes: HashSet<_> = check_partners.values().copied().collect();
+            for sid in 0..self.slots.len() {
+                if progress.cancel.load(Ordering::Relaxed) { self.force_full = true; return Ok(None); }
+                let matches = |f: &ListedFile| f.identity.is_none() && sizes.contains(&f.size);
+                if !self.slots[sid].alive || !self.slots[sid].big.iter().any(matches) { continue; }
+                let abs = self.slot_abs_path(sid as u32);
+                for f in self.slots[sid].big.iter_mut().filter(|f| matches(f)) {
+                    if progress.cancel.load(Ordering::Relaxed) { self.force_full = true; return Ok(None); }
+                    let (measured, ident) = large_file_info(&abs.join(&f.name), f.size, 0);
+                    if let Some(id) = ident && check_partners.get(&id) == Some(&f.size) {
+                        f.size = measured;
+                        f.identity = ident;
                     }
                 }
             }
@@ -557,8 +583,9 @@ impl SlabCache {
             let slot = &mut self.slots[id as usize];
             if !slot.alive { continue; }
             slot.alive = false;
-            for f in &slot.big { if let Some(fid) = f.identity { affected_ids.insert(fid); } }
-            self.by_rel.remove(&slot.rel_key);
+            for f in core::mem::take(&mut slot.big) { if let Some(fid) = f.identity { affected_ids.insert(fid); } }
+            self.by_rel.remove(&core::mem::take(&mut slot.rel_key));
+            slot.name = OsString::new();
             stack.extend(core::mem::take(&mut slot.subdirs));
         }
     }

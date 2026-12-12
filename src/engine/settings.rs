@@ -8,6 +8,7 @@ use super::lock::LockExt;
 pub(super) const FILE: &str = "settings.ini";
 pub(super) const MAX_BYTES: u64 = 512 * 1024;
 const FORMAT: &str = "wisping-settings-1";
+const FLAGS: [&str; 7] = ["log", "reports", "backups", "remember", "restorepoint", "lowdisk", "history"];
 const LEGACY_BYTES: u64 = 64 * 1024;
 
 #[derive(Default)]
@@ -88,10 +89,6 @@ fn text_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == key).map(|(_, v)| v.trim())
 }
 
-pub(super) fn recognized(text: &str) -> bool {
-    text_value(text, "format") == Some(FORMAT)
-}
-
 impl Settings {
     fn flags(text: &str) -> Self {
         Self {
@@ -107,24 +104,37 @@ impl Settings {
     }
 
     fn decode(text: &str) -> Option<Self> {
-        if !recognized(text) || text.lines().rev().find(|l| !l.trim().is_empty()).map(str::trim) != Some("complete=1") {
-            return None;
+        let mut fields = std::collections::HashSet::new();
+        let mut complete = false;
+        let mut selection = None;
+        for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with([';', '#'])) {
+            if complete || line.contains('\0') { return None; }
+            let (key, value) = line.split_once('=')?;
+            let (key, value) = (key.trim(), value.trim());
+            if key != "clean" && !fields.insert(key) { return None; }
+            match key {
+                "format" if value == FORMAT => {}
+                flag if FLAGS.contains(&flag) && matches!(value, "0" | "1") => {}
+                "keep_recent" if matches!(value, "all" | "recent") => {}
+                "theme" if matches!(value, "dark" | "light") => {}
+                "page" | "width" | "height" if value.parse::<i32>().is_ok() => {}
+                "clean" => match &mut selection {
+                    None if value.is_empty() => selection = Some(Vec::new()),
+                    None => selection = Some(vec![value.to_owned()]),
+                    Some(ids) if !ids.is_empty() && !value.is_empty() => ids.push(value.to_owned()),
+                    Some(_) => return None,
+                },
+                "complete" if value == "1" => complete = true,
+                _ => return None,
+            }
         }
-        for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
-            let valid = match key.trim() {
-                "log" | "reports" | "backups" | "remember" | "restorepoint" | "lowdisk" | "history" => matches!(value.trim(), "0" | "1"),
-                "keep_recent" => matches!(value.trim(), "all" | "recent"),
-                _ => true,
-            };
-            if !valid { return None; }
-        }
+        if !complete || !fields.contains("format") { return None; }
         let mut s = Self::flags(text);
         s.include_recent = text_value(text, "keep_recent") == Some("all");
         if s.remember {
             s.theme = text_value(text, "theme").map(|v| v == "dark");
             s.window = parse_state(text);
-            let mut entries = text.lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| k.trim() == "clean").map(|(_, v)| v.trim()).peekable();
-            if entries.peek().is_some() { s.clean = Some(entries.filter(|id| !id.is_empty()).map(str::to_owned).collect()); }
+            s.clean = selection;
         }
         Some(s)
     }
@@ -147,24 +157,40 @@ impl Settings {
         text.into_bytes()
     }
 
-    fn legacy(directory: &fsx::PinnedDir) -> (Self, io::Result<bool>) {
+    fn legacy(directory: &fsx::PinnedDir, fallback: Option<&fsx::PinnedDir>) -> (Self, io::Result<bool>) {
         let mut present = Ok(false);
-        let mut read = |name: &str| match data::read_file_text(directory, name.as_ref(), LEGACY_BYTES) {
+        let load = |name: &str| {
+            let result = data::read_file_text(directory, name.as_ref(), LEGACY_BYTES);
+            if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) && let Some(other) = fallback {
+                return data::read_file_text(other, name.as_ref(), LEGACY_BYTES);
+            }
+            result
+        };
+        let mut read = |name: &str| match load(name) {
             Ok(text) => { if present.is_ok() { present = Ok(true); } Some(text) }
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => { present = Err(error); None }
         };
-        let mut s = Self::flags(&read("settings.txt").unwrap_or_default());
+        let flags = read("settings.txt").unwrap_or_default();
+        let mut s = Self::flags(&flags);
         s.include_recent = read("keep-recent.txt").is_some_and(|t| t.trim() == "all");
         if s.remember {
             s.theme = read("theme.txt").map(|t| t.trim() == "dark");
             s.window = read("state.txt").and_then(|t| parse_state(&t));
             s.clean = read("clean.txt").map(|t| t.lines().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned).collect());
         }
+        let mut seen = std::collections::HashSet::new();
+        for line in flags.lines() {
+            let (key, value) = line.split_once('=').unwrap_or((line, ""));
+            let key = key.trim();
+            if FLAGS.contains(&key) && (!seen.insert(key) || !matches!(value.trim(), "0" | "1")) {
+                return (s, Err(io::Error::new(io::ErrorKind::InvalidData, "invalid legacy settings")));
+            }
+        }
         (s, present)
     }
 
-    fn snapshot(directory: &fsx::PinnedDir) -> io::Result<Option<Self>> {
+    pub(super) fn snapshot(directory: &fsx::PinnedDir) -> io::Result<Option<Self>> {
         match data::read_file_text(directory, FILE.as_ref(), MAX_BYTES) {
             Ok(text) => Self::decode(&text).map(Some).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid settings file")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -172,9 +198,9 @@ impl Settings {
         }
     }
 
-    pub(super) fn for_location(directory: &fsx::PinnedDir) -> io::Result<Option<Self>> {
+    pub(super) fn for_location(directory: &fsx::PinnedDir, source: Option<&fsx::PinnedDir>) -> io::Result<Option<Self>> {
         if let Some(settings) = Self::snapshot(directory)? { return Ok(Some(settings)); }
-        let (settings, present) = Self::legacy(directory);
+        let (settings, present) = Self::legacy(directory, source);
         Ok(present?.then_some(settings))
     }
 
@@ -192,8 +218,8 @@ pub fn load() -> io::Result<()> {
     let (loaded, migrate) = match fsx::PinnedDir::open(&data::root()) {
         Ok(dir) => match Settings::snapshot(&dir) {
             Ok(Some(s)) => (s, Ok(false)),
-            Ok(None) => Settings::legacy(&dir),
-            Err(error) => (Settings::legacy(&dir).0, Err(error)),
+            Ok(None) => Settings::legacy(&dir, None),
+            Err(error) => (Settings::legacy(&dir, None).0, Err(error)),
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound && !data::is_custom() => (Settings::default(), Ok(false)),
         Err(error) => (Settings::default(), Err(error)),

@@ -467,7 +467,7 @@ fn list_dir(path: &Path, progress: &Progress, count_progress: bool) -> io::Resul
             l.incomplete = true;
             continue;
         };
-        if md.file_type().is_symlink() {
+        if md.file_type().is_symlink() || (md.is_dir() && fsx::attrs_reparse(md.file_attributes())) {
             continue;
         }
         if md.is_dir() {

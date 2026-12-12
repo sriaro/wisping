@@ -445,7 +445,7 @@ pub fn set_enabled(e: &mut StartupEntry, enable: bool) -> io::Result<()> {
     Ok(())
 }
 
-pub fn delete(e: &StartupEntry, backup_dir: &Path) -> io::Result<()> {
+pub fn delete(e: &StartupEntry, backup_dir: &data::BackupDir) -> io::Result<()> {
     invalidate_cache();
     if e.system { return Err(io::Error::other("system")); }
     match e.kind {
@@ -466,6 +466,9 @@ pub fn delete(e: &StartupEntry, backup_dir: &Path) -> io::Result<()> {
         let mut kept = std::ffi::OsString::from(if e.hive == Hive::Machine { "startup-common-" } else { "startup-user-" });
         kept.push(leaf);
         let elevated = sys::elevation()?;
+        if !elevated && e.hive == Hive::Machine {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "needs administrator rights"));
+        }
         source.backup_and_remove_file(leaf, &backup, &kept, |path, copy| {
             if !elevated {
                 return Ok(());
@@ -473,7 +476,7 @@ pub fn delete(e: &StartupEntry, backup_dir: &Path) -> io::Result<()> {
             let mut bytes = Vec::new();
             copy.take(super::backups::MAX_FILE + 1).read_to_end(&mut bytes)?;
             if bytes.len() as u64 > super::backups::MAX_FILE {
-                return Ok(());
+                return if backup_dir.retained() { Err(io::Error::other("backup is too large")) } else { Ok(()) };
             }
             regbackup::integrity::record(path, &bytes)
         })?;

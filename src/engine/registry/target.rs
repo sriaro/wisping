@@ -84,7 +84,7 @@ pub(in crate::engine) fn open_read(parent: &RegKey, part: &str) -> io::Result<Re
 }
 
 fn child(parent: &RegKey, part: &str, flags: u32, created: Option<&mut bool>) -> io::Result<RegKey> {
-    if part.is_empty() || part.contains(['\\', '\0']) || part == "." || part == ".." {
+    if !valid_component(part) {
         return Err(refused());
     }
     let expected = format!("{}\\{part}", native_name(parent)?);
@@ -123,10 +123,18 @@ pub(in crate::engine) fn open(machine: bool, path: &str, flags: u32, create: boo
     open_path(machine, path, flags, create.then_some(&mut created))
 }
 
+fn valid_component(part: &str) -> bool {
+    !matches!(part, "" | "." | "..") && !part.bytes().any(|byte| matches!(byte, 0 | b'\\'))
+}
+
+pub(in crate::engine) fn valid_path(path: &str) -> bool {
+    path.split('\\').all(valid_component)
+}
+
 pub(in crate::engine) fn open_path(machine: bool, path: &str, flags: u32, mut created: Option<&mut bool>) -> io::Result<RegKey> {
     let create = created.is_some();
+    if !valid_path(path) { return Err(refused()); }
     let parts: Vec<&str> = path.split('\\').collect();
-    if parts.iter().any(|part| part.is_empty() || part.contains('\0') || *part == "." || *part == "..") { return Err(refused()); }
     let traversal = KEY_READ | KEY_WOW64_64KEY | if create { KEY_CREATE_SUB_KEY } else { 0 };
     let mut key = open_root(machine, traversal)?;
     let root_name = native_name(&key)?;
