@@ -1,0 +1,13 @@
+[package]
+name = "make-assets"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+tiny-skia = "0.12"
+resvg = { version = "0.48", default-features = false }
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
+png = "0.18"
+
+[workspace]
